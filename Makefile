@@ -1,4 +1,4 @@
-.PHONY: experiment research-cmux result status
+.PHONY: experiment research-cmux result status wait
 
 # ── Defaults ──────────────────────────────────────────────────────────────────
 ENV       ?= LunarLander-v3
@@ -48,6 +48,17 @@ status:
 		exit 1; \
 	fi
 	@source $(SURFACES) && cmux capture-pane --surface "$$EXPERIMENT" --lines 30
+
+# ── Wait for experiment completion ───────────────────────────────────────────
+# Polls the log every 30s until AGENT_RESULT appears, then prints the result.
+# Run this after 'make experiment' to block until the run finishes.
+# Use in the background to avoid tying up the terminal:
+#   make wait &
+wait:
+	@echo "Waiting for experiment to complete (polling every 30s)..."
+	@until grep -q "AGENT_RESULT:" $(LOG) 2>/dev/null; do sleep 30; done
+	@echo "Experiment complete!"
+	@grep "AGENT_RESULT:" $(LOG) | tail -1
 
 # ── Extract result from completed experiment ──────────────────────────────────
 # Greps the log for the AGENT_RESULT line emitted at end of training.

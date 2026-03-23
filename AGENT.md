@@ -62,45 +62,27 @@ For each experiment:
    make experiment-direct            # runs in foreground, blocks until complete
    ```
 
-6. **Monitor progress while the experiment runs:**
-
-   Via make (preferred):
+6. **Wait for completion — use the background poller:**
    ```bash
-   make status        # shows last 30 lines of the experiment pane
+   make wait &
+   ```
+   This polls the log every 30s and prints the result as soon as `AGENT_RESULT:` appears.
+   Running it with `&` returns control immediately so you can update `hypothesis_log.md`,
+   prepare the next hypothesis, or do other work while the experiment runs.
+
+   If you need to check progress mid-run without waiting:
+   ```bash
+   make status        # last 30 lines of the experiment pane (scrollback)
+   tail -f /tmp/useless-experiment.log   # live log stream
    ```
 
-   Or directly:
-   ```bash
-   # See what surface the experiment is on
-   cat /tmp/useless-surfaces         # outputs: EXPERIMENT=surface:XX
-
-   # Capture recent pane output
-   source /tmp/useless-surfaces && cmux capture-pane --surface "$EXPERIMENT" --lines 30
-
-   # Watch the log file grow
-   tail -f /tmp/useless-experiment.log
-   ```
-
-7. **Detect completion and extract the result:**
-
-   The experiment is complete when `AGENT_RESULT:` appears in the log. Check with:
-   ```bash
-   grep "AGENT_RESULT:" /tmp/useless-experiment.log
-   ```
-
-   If that returns nothing, the experiment is still running — poll `make status` and try again.
-
-   Once complete, extract the scalar:
+7. **Extract the result once complete:**
    ```bash
    make result
    # equivalent to:
    grep "AGENT_RESULT:" /tmp/useless-experiment.log | tail -1 | awk '{print $2}'
    ```
-
-   You can also confirm completion by checking the pane for "Training complete!":
-   ```bash
-   source /tmp/useless-surfaces && cmux capture-pane --surface "$EXPERIMENT" | grep "Training complete"
-   ```
+   If `make result` returns nothing, `make wait` hasn't fired yet — the run is still going.
 
 8. **Compare to baseline** — the current best is in `hypothesis_log.md`
 9. **Decide keep or discard:**
