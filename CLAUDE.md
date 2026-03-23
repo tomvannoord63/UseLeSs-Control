@@ -230,7 +230,7 @@ cat /tmp/useless-surfaces           # outputs: EXPERIMENT=surface:XX
 # Capture recent pane output (last 30 lines)
 make status
 # equivalent:
-source /tmp/useless-surfaces && cmux capture-pane --surface "$EXPERIMENT" | tail -30
+source /tmp/useless-surfaces && cmux capture-pane --surface "$EXPERIMENT" --lines 30
 
 # Check if the run has finished
 source /tmp/useless-surfaces && cmux capture-pane --surface "$EXPERIMENT" | grep "Training complete"

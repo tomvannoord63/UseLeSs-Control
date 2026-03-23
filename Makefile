@@ -47,7 +47,7 @@ status:
 		echo "No surfaces file found — has an experiment been launched?"; \
 		exit 1; \
 	fi
-	@source $(SURFACES) && cmux capture-pane --surface "$$EXPERIMENT" | tail -30
+	@source $(SURFACES) && cmux capture-pane --surface "$$EXPERIMENT" --lines 30
 
 # ── Extract result from completed experiment ──────────────────────────────────
 # Greps the log for the AGENT_RESULT line emitted at end of training.

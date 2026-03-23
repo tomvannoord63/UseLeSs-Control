@@ -75,7 +75,7 @@ For each experiment:
    cat /tmp/useless-surfaces         # outputs: EXPERIMENT=surface:XX
 
    # Capture recent pane output
-   source /tmp/useless-surfaces && cmux capture-pane --surface "$EXPERIMENT" | tail -30
+   source /tmp/useless-surfaces && cmux capture-pane --surface "$EXPERIMENT" --lines 30
 
    # Watch the log file grow
    tail -f /tmp/useless-experiment.log
