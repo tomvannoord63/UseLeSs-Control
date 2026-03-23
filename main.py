@@ -1,0 +1,290 @@
+import argparse
+import random
+from pathlib import Path
+
+import gymnasium as gym
+import numpy as np
+import torch
+import wandb
+
+from models import BaselineController, HierarchicalPPOAgent
+from train import evaluate, train
+
+
+def set_seed(seed: int):
+    """Set random seeds for reproducibility."""
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    random.seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+
+
+def get_agent(args, state_dim: int, action_dim: int):
+    """Create agent based on config."""
+    if args.agent_type == "hierarchical":
+        agent = HierarchicalPPOAgent(
+            state_dim=state_dim,
+            action_dim=action_dim,
+            latent_dim=args.latent_dim,
+            planner_hidden=args.planner_hidden,
+            controller_hidden=args.controller_hidden,
+            K=args.K,
+            history_len=args.history_len,
+            lr=args.lr,
+        )
+        print(f"Created Hierarchical Agent (K={args.K})")
+    elif args.agent_type == "baseline":
+        agent = BaselineController(
+            state_dim=state_dim,
+            action_dim=action_dim,
+            hidden_dims=args.controller_hidden,
+            lr=args.lr,
+        )
+        print("Created Baseline Controller")
+    else:
+        raise ValueError(f"Unknown agent type: {args.agent_type}")
+
+    # Count parameters
+    n_params = sum(p.numel() for p in agent.parameters())
+    print(f"Total parameters: {n_params:,}")
+
+    return agent
+
+
+def main(args):
+    # Set seed
+    set_seed(args.seed)
+
+    # Device
+    if args.cuda and torch.cuda.is_available():
+        device = torch.device("cuda")
+    elif args.mps and torch.backends.mps.is_available():
+        device = torch.device("mps")
+    else:
+        device = torch.device("cpu")
+    print(f"Using device: {device}")
+
+    # Create environments
+    env = gym.make(args.env)
+    eval_env = gym.make(args.env)
+
+    # Get dimensions
+    state_dim = env.observation_space.shape[0]
+    action_dim = env.action_space.n
+    print(f"Environment: {args.env}")
+    print(f"State dim: {state_dim}, Action dim: {action_dim}")
+
+    # Create agent
+    agent = get_agent(args, state_dim, action_dim)
+    agent = agent.to(device)
+
+    # Initialize wandb
+    if args.wandb:
+        wandb.init(
+            project=args.wandb_project,
+            name=args.run_name,
+            config=vars(args),
+            tags=[args.agent_type, args.env],
+        )
+
+    # Train or evaluate
+    if args.mode == "train":
+        print(f"\n{'='*60}")
+        print("Starting training...")
+        print(f"{'='*60}\n")
+
+        train(
+            agent=agent,
+            env=env,
+            eval_env=eval_env,
+            n_iterations=args.n_iterations,
+            n_steps_per_iter=args.n_steps_per_iter,
+            n_epochs=args.n_epochs,
+            batch_size=args.batch_size,
+            gamma=args.gamma,
+            lambda_=args.lambda_,
+            epsilon=args.epsilon,
+            c1=args.c1,
+            c2=args.c2,
+            c3=args.c3,
+            history_len=args.history_len,
+            eval_frequency=args.eval_frequency,
+            n_eval_episodes=args.n_eval_episodes,
+            device=device,
+            log_wandb=args.wandb,
+            save_frequency=args.save_frequency,
+            save_path=args.save_path,
+        )
+
+    elif args.mode == "eval":
+        print(f"\n{'='*60}")
+        print("Evaluating model...")
+        print(f"{'='*60}\n")
+
+        # Load checkpoint
+        if args.checkpoint:
+            print(f"Loading checkpoint from {args.checkpoint}")
+            agent.load_state_dict(torch.load(args.checkpoint, map_location=device))
+        else:
+            print("Warning: No checkpoint provided, using random weights")
+
+        # Evaluate
+        metrics = evaluate(
+            agent=agent,
+            env=eval_env,
+            n_episodes=args.n_eval_episodes,
+            history_len=args.history_len,
+            device=device,
+            render=args.render,
+        )
+
+        print(f"\nEvaluation Results:")
+        print(
+            f"  Mean Reward: {metrics['mean_reward']:.2f} ± {metrics['std_reward']:.2f}"
+        )
+        print(
+            f"  Mean Length: {metrics['mean_length']:.1f} ± {metrics['std_length']:.1f}"
+        )
+        print(f"  Min Reward: {metrics['min_reward']:.2f}")
+        print(f"  Max Reward: {metrics['max_reward']:.2f}")
+
+    # Close environments
+    env.close()
+    eval_env.close()
+
+    if args.wandb:
+        wandb.finish()
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Hierarchical PPO for CartPole")
+
+    # General
+    parser.add_argument(
+        "--mode",
+        type=str,
+        default="train",
+        choices=["train", "eval"],
+        help="Mode: train or eval",
+    )
+    parser.add_argument(
+        "--env", type=str, default="CartPole-v1", help="Gymnasium environment"
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Random seed")
+    parser.add_argument("--cuda", action="store_true", help="Use CUDA if available")
+    parser.add_argument("--mps", action="store_true", help="Use MPS (Apple Silicon) if available")
+
+    # Agent
+    parser.add_argument(
+        "--agent-type",
+        type=str,
+        default="hierarchical",
+        choices=["hierarchical", "baseline"],
+        help="Agent type",
+    )
+    parser.add_argument(
+        "--K", type=int, default=10, help="Planner update frequency (hierarchical only)"
+    )
+    parser.add_argument(
+        "--latent-dim",
+        type=int,
+        default=64,
+        help="Latent dimension (hierarchical only)",
+    )
+    parser.add_argument(
+        "--planner-hidden",
+        type=int,
+        default=128,
+        help="Planner hidden size (hierarchical only)",
+    )
+    parser.add_argument(
+        "--controller-hidden",
+        type=int,
+        nargs="+",
+        default=[128, 64],
+        help="Controller hidden sizes",
+    )
+    parser.add_argument(
+        "--history-len",
+        type=int,
+        default=20,
+        help="State history length (hierarchical only)",
+    )
+
+    # Training
+    parser.add_argument(
+        "--n-iterations", type=int, default=1000, help="Number of training iterations"
+    )
+    parser.add_argument(
+        "--n-steps-per-iter", type=int, default=2048, help="Steps per iteration"
+    )
+    parser.add_argument(
+        "--n-epochs", type=int, default=10, help="PPO epochs per iteration"
+    )
+    parser.add_argument("--batch-size", type=int, default=64, help="Mini-batch size")
+    parser.add_argument("--lr", type=float, default=3e-4, help="Learning rate")
+
+    # PPO hyperparameters
+    parser.add_argument("--gamma", type=float, default=0.99, help="Discount factor")
+    parser.add_argument(
+        "--lambda", type=float, default=0.95, dest="lambda_", help="GAE lambda"
+    )
+    parser.add_argument("--epsilon", type=float, default=0.2, help="PPO clip parameter")
+    parser.add_argument("--c1", type=float, default=0.5, help="Value loss coefficient")
+    parser.add_argument("--c2", type=float, default=0.01, help="Entropy coefficient")
+    parser.add_argument(
+        "--c3",
+        type=float,
+        default=0.1,
+        help="Auxiliary loss coefficient (hierarchical only)",
+    )
+
+    # Evaluation
+    parser.add_argument(
+        "--eval-frequency", type=int, default=10, help="Evaluate every N iterations"
+    )
+    parser.add_argument(
+        "--n-eval-episodes", type=int, default=10, help="Number of evaluation episodes"
+    )
+    parser.add_argument(
+        "--render", action="store_true", help="Render during evaluation"
+    )
+
+    # Logging and saving
+    parser.add_argument(
+        "--save-path", type=str, default="checkpoints", help="Path to save checkpoints"
+    )
+    parser.add_argument(
+        "--save-frequency",
+        type=int,
+        default=100,
+        help="Save checkpoint every N iterations",
+    )
+    parser.add_argument(
+        "--checkpoint", type=str, default=None, help="Path to checkpoint for evaluation"
+    )
+    parser.add_argument(
+        "--wandb", action="store_true", help="Use Weights & Biases logging"
+    )
+    parser.add_argument(
+        "--wandb-project", type=str, default="hierarchical-ppo", help="W&B project name"
+    )
+    parser.add_argument("--run-name", type=str, default=None, help="W&B run name")
+
+    args = parser.parse_args()
+
+    # Generate run name if not provided
+    if args.run_name is None:
+        if args.agent_type == "hierarchical":
+            args.run_name = f"{args.agent_type}_K{args.K}_seed{args.seed}"
+        else:
+            args.run_name = f"{args.agent_type}_seed{args.seed}"
+
+    return args
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    main(args)

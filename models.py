@@ -1,0 +1,465 @@
+from collections import deque
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.distributions import Categorical
+
+
+class SlowPlanner(nn.Module):
+    """
+    LSTM-based planner that processes state history to produce plan embeddings.
+    Operates at low frequency (e.g., every K timesteps).
+    """
+
+    def __init__(self, state_dim=4, hidden_dim=128, latent_dim=64, num_layers=2):
+        super().__init__()
+        self.state_dim = state_dim
+        self.hidden_dim = hidden_dim
+        self.latent_dim = latent_dim
+
+        self.lstm = nn.LSTM(
+            input_size=state_dim,
+            hidden_size=hidden_dim,
+            num_layers=num_layers,
+            batch_first=True,
+        )
+
+        self.to_latent = nn.Sequential(nn.Linear(hidden_dim, latent_dim), nn.ReLU())
+
+    def forward(self, state_history):
+        """
+        Args:
+            state_history: [batch_size, seq_len, state_dim]
+        Returns:
+            plan_latent: [batch_size, latent_dim]
+        """
+        # LSTM forward pass
+        lstm_out, (hidden, cell) = self.lstm(state_history)
+
+        # Use final hidden state
+        final_hidden = hidden[-1]  # [batch_size, hidden_dim]
+
+        # Project to latent space
+        plan_latent = self.to_latent(final_hidden)
+
+        return plan_latent
+
+
+class FastController(nn.Module):
+    """
+    MLP-based controller that takes current state + plan latent
+    and outputs action distribution.
+    Operates at high frequency (every timestep).
+    """
+
+    def __init__(self, state_dim=4, latent_dim=64, action_dim=2, hidden_dims=[128, 64]):
+        super().__init__()
+        self.state_dim = state_dim
+        self.latent_dim = latent_dim
+        self.action_dim = action_dim
+
+        # Build network
+        layers = []
+        input_dim = state_dim + latent_dim
+
+        for hidden_dim in hidden_dims:
+            layers.append(nn.Linear(input_dim, hidden_dim))
+            layers.append(nn.ReLU())
+            input_dim = hidden_dim
+
+        layers.append(nn.Linear(input_dim, action_dim))
+
+        self.net = nn.Sequential(*layers)
+
+    def forward(self, state, plan_latent):
+        """
+        Args:
+            state: [batch_size, state_dim]
+            plan_latent: [batch_size, latent_dim]
+        Returns:
+            action_logits: [batch_size, action_dim]
+        """
+        x = torch.cat([state, plan_latent], dim=-1)
+        action_logits = self.net(x)
+        return action_logits
+
+
+class HierarchicalPPOAgent(nn.Module):
+    """
+    Complete hierarchical PPO agent combining slow planner and fast controller.
+    """
+
+    def __init__(
+        self,
+        state_dim=4,
+        action_dim=2,
+        latent_dim=64,
+        planner_hidden=128,
+        controller_hidden=[128, 64],
+        K=10,
+        history_len=20,
+        lr=3e-4,
+    ):
+        super().__init__()
+
+        self.state_dim = state_dim
+        self.action_dim = action_dim
+        self.latent_dim = latent_dim
+        self.K = K  # Planner update frequency
+        self.history_len = history_len
+
+        # Components
+        self.planner = SlowPlanner(state_dim, planner_hidden, latent_dim)
+        self.controller = FastController(
+            state_dim, latent_dim, action_dim, controller_hidden
+        )
+
+        # Value function (shared planner, separate head)
+        self.value_head = nn.Sequential(
+            nn.Linear(state_dim + latent_dim, 128), nn.ReLU(), nn.Linear(128, 1)
+        )
+
+        # Auxiliary future predictor
+        self.future_predictor = nn.Sequential(
+            nn.Linear(latent_dim, 64), nn.ReLU(), nn.Linear(64, state_dim)
+        )
+
+        # Optimizer
+        self.optimizer = torch.optim.Adam(self.parameters(), lr=lr)
+
+        # Internal state for rollouts
+        self.plan_latent = None
+        self.time_since_plan = K  # Force update on first call
+
+    def reset(self):
+        """Reset internal state (call at episode start)."""
+        self.plan_latent = None
+        self.time_since_plan = self.K
+
+    def act(self, state, state_history, deterministic=False):
+        """
+        Select action given current state and history.
+
+        Args:
+            state: [batch_size, state_dim] or [state_dim]
+            state_history: [batch_size, history_len, state_dim] or [history_len, state_dim]
+            deterministic: if True, select argmax action
+
+        Returns:
+            action: selected action(s)
+            log_prob: log probability of action
+            entropy: entropy of action distribution
+        """
+        # Handle single state case
+        single_state = False
+        if state.dim() == 1:
+            state = state.unsqueeze(0)
+            state_history = state_history.unsqueeze(0)
+            single_state = True
+
+        # Update plan if needed
+        if self.time_since_plan >= self.K:
+            self.plan_latent = self.planner(state_history)
+            self.time_since_plan = 0
+
+        # Get action distribution
+        action_logits = self.controller(state, self.plan_latent)
+        dist = Categorical(logits=action_logits)
+
+        if deterministic:
+            action = action_logits.argmax(dim=-1)
+        else:
+            action = dist.sample()
+
+        log_prob = dist.log_prob(action)
+        entropy = dist.entropy()
+
+        self.time_since_plan += 1
+
+        # Handle single state case
+        if single_state:
+            action = action.squeeze(0)
+            log_prob = log_prob.squeeze(0)
+            entropy = entropy.squeeze(0)
+
+        return action, log_prob, entropy
+
+    def get_value(self, state, plan_latent=None):
+        """
+        Compute value function.
+
+        Args:
+            state: [batch_size, state_dim]
+            plan_latent: [batch_size, latent_dim] or None (use cached)
+
+        Returns:
+            value: [batch_size, 1] or [batch_size]
+        """
+        if plan_latent is None:
+            plan_latent = self.plan_latent
+
+        x = torch.cat([state, plan_latent], dim=-1)
+        value = self.value_head(x).squeeze(-1)
+        return value
+
+    def compute_loss(
+        self,
+        states,
+        actions,
+        old_log_probs,
+        advantages,
+        returns,
+        state_histories,
+        plan_update_masks,
+        stored_plan_latents,
+        episode_ids,
+        timesteps,
+        epsilon=0.2,
+        c1=0.5,
+        c2=0.01,
+        c3=0.1,
+    ):
+        """
+        Compute PPO loss with auxiliary losses.
+
+        Args:
+            states: [batch_size, state_dim]
+            actions: [batch_size]
+            old_log_probs: [batch_size]
+            advantages: [batch_size]
+            returns: [batch_size]
+            state_histories: [batch_size, history_len, state_dim]
+            plan_update_masks: [batch_size] boolean array
+            stored_plan_latents: [batch_size, latent_dim]
+            episode_ids: [batch_size] episode ID for each sample
+            timesteps: [batch_size] timestep within episode for each sample
+            epsilon: PPO clipping parameter
+            c1: value loss coefficient
+            c2: entropy coefficient
+            c3: auxiliary loss coefficient
+
+        Returns:
+            total_loss: scalar loss
+            info: dict of loss components
+        """
+        batch_size = len(states)
+
+        # Start with stored plan latents
+        plan_latents = stored_plan_latents.clone()
+
+        # Recompute plans for samples where plan was updated
+        # This ensures gradients flow through planner
+        update_indices = torch.where(plan_update_masks)[0]
+        if len(update_indices) > 0:
+            updated_plans = self.planner(state_histories[update_indices])
+            plan_latents[update_indices] = updated_plans
+
+        # Get action distribution (batched)
+        action_logits = self.controller(states, plan_latents)
+        dist = Categorical(logits=action_logits)
+
+        new_log_probs = dist.log_prob(actions)
+        entropies = dist.entropy()
+
+        # Value function
+        values = self.get_value(states, plan_latents)
+
+        # PPO policy loss (clipped)
+        ratio = torch.exp(new_log_probs - old_log_probs)
+        surr1 = ratio * advantages
+        surr2 = torch.clamp(ratio, 1 - epsilon, 1 + epsilon) * advantages
+        policy_loss = -torch.min(surr1, surr2).mean()
+
+        # Value loss
+        value_loss = F.mse_loss(values, returns)
+
+        # Entropy bonus
+        entropy_loss = -entropies.mean()
+
+        # Auxiliary loss: future state prediction
+        # Only compute for samples where plan was updated AND the future state
+        # (K steps ahead) is in the same episode and present in this batch
+        future_pred_loss = torch.tensor(0.0, device=states.device)
+        n_future_preds = 0
+
+        # Build a lookup table: (episode_id, timestep) -> batch_index
+        state_lookup = {}
+        for batch_idx in range(batch_size):
+            key = (episode_ids[batch_idx], timesteps[batch_idx])
+            state_lookup[key] = batch_idx
+
+        for idx in update_indices:
+            # Look for the state K steps ahead in the same episode
+            future_key = (episode_ids[idx], timesteps[idx] + self.K)
+            if future_key in state_lookup:
+                future_idx = state_lookup[future_key]
+                pred_future = self.future_predictor(plan_latents[idx : idx + 1])
+                target_future = states[future_idx : future_idx + 1]
+                future_pred_loss += F.mse_loss(pred_future, target_future)
+                n_future_preds += 1
+
+        if n_future_preds > 0:
+            future_pred_loss /= n_future_preds
+
+        # Total loss
+        total_loss = (
+            policy_loss + c1 * value_loss + c2 * entropy_loss + c3 * future_pred_loss
+        )
+
+        # Info dict for logging
+        info = {
+            "policy_loss": policy_loss.item(),
+            "value_loss": value_loss.item(),
+            "entropy": entropies.mean().item(),
+            "future_pred_loss": future_pred_loss.item(),
+            "total_loss": total_loss.item(),
+            "ratio_mean": ratio.mean().item(),
+            "ratio_std": ratio.std().item(),
+            "advantage_mean": advantages.mean().item(),
+            "n_plan_updates": len(update_indices),
+        }
+
+        return total_loss, info
+
+
+class BaselineController(nn.Module):
+    """
+    Baseline: Simple MLP controller without hierarchy.
+    For ablation studies.
+    """
+
+    def __init__(self, state_dim=4, action_dim=2, hidden_dims=[128, 64], lr=3e-4):
+        super().__init__()
+
+        self.state_dim = state_dim
+        self.action_dim = action_dim
+
+        # Policy network
+        layers = []
+        input_dim = state_dim
+        for hidden_dim in hidden_dims:
+            layers.append(nn.Linear(input_dim, hidden_dim))
+            layers.append(nn.ReLU())
+            input_dim = hidden_dim
+        layers.append(nn.Linear(input_dim, action_dim))
+
+        self.policy_net = nn.Sequential(*layers)
+
+        # Value network
+        value_layers = []
+        input_dim = state_dim
+        for hidden_dim in hidden_dims:
+            value_layers.append(nn.Linear(input_dim, hidden_dim))
+            value_layers.append(nn.ReLU())
+            input_dim = hidden_dim
+        value_layers.append(nn.Linear(input_dim, 1))
+
+        self.value_net = nn.Sequential(*value_layers)
+
+        self.optimizer = torch.optim.Adam(self.parameters(), lr=lr)
+
+    def reset(self):
+        """For compatibility with hierarchical agent."""
+        pass
+
+    def act(self, state, state_history=None, deterministic=False):
+        """Select action (ignores history)."""
+        if state.dim() == 1:
+            state = state.unsqueeze(0)
+            single = True
+        else:
+            single = False
+
+        action_logits = self.policy_net(state)
+        dist = Categorical(logits=action_logits)
+
+        if deterministic:
+            action = action_logits.argmax(dim=-1)
+        else:
+            action = dist.sample()
+
+        log_prob = dist.log_prob(action)
+        entropy = dist.entropy()
+
+        if single:
+            action = action.squeeze(0)
+            log_prob = log_prob.squeeze(0)
+            entropy = entropy.squeeze(0)
+
+        return action, log_prob, entropy
+
+    def get_value(self, state, plan_latent=None):
+        """Compute value (ignores plan_latent)."""
+        value = self.value_net(state).squeeze(-1)
+        return value
+
+    def compute_loss(
+        self,
+        states,
+        actions,
+        old_log_probs,
+        advantages,
+        returns,
+        epsilon=0.2,
+        c1=0.5,
+        c2=0.01,
+    ):
+        """Standard PPO loss."""
+        action_logits = self.policy_net(states)
+        dist = Categorical(logits=action_logits)
+
+        new_log_probs = dist.log_prob(actions)
+        entropies = dist.entropy()
+
+        values = self.get_value(states)
+
+        # PPO losses
+        ratio = torch.exp(new_log_probs - old_log_probs)
+        surr1 = ratio * advantages
+        surr2 = torch.clamp(ratio, 1 - epsilon, 1 + epsilon) * advantages
+        policy_loss = -torch.min(surr1, surr2).mean()
+
+        value_loss = F.mse_loss(values, returns)
+        entropy_loss = -entropies.mean()
+
+        total_loss = policy_loss + c1 * value_loss + c2 * entropy_loss
+
+        info = {
+            "policy_loss": policy_loss.item(),
+            "value_loss": value_loss.item(),
+            "entropy": entropies.mean().item(),
+            "total_loss": total_loss.item(),
+        }
+
+        return total_loss, info
+
+
+if __name__ == "__main__":
+    # Test the models
+    print("Testing SlowPlanner...")
+    planner = SlowPlanner(state_dim=4, hidden_dim=128, latent_dim=64)
+    history = torch.randn(2, 20, 4)  # batch_size=2, seq_len=20, state_dim=4
+    plan = planner(history)
+    print(f"Plan shape: {plan.shape}")  # Should be [2, 64]
+
+    print("\nTesting FastController...")
+    controller = FastController(state_dim=4, latent_dim=64, action_dim=2)
+    state = torch.randn(2, 4)
+    action_logits = controller(state, plan)
+    print(f"Action logits shape: {action_logits.shape}")  # Should be [2, 2]
+
+    print("\nTesting HierarchicalPPOAgent...")
+    agent = HierarchicalPPOAgent(state_dim=4, action_dim=2, K=10)
+    agent.reset()
+
+    state = torch.randn(4)
+    history = torch.randn(20, 4)
+    action, log_prob, entropy = agent.act(state, history)
+    print(f"Action: `{action}, Log prob: {log_prob}, Entropy: {entropy}")
+
+    value = agent.get_value(state.unsqueeze(0))
+    print(f"Value: {value}")
+
+    print("\nAll model tests passed!")

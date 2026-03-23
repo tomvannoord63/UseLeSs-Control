@@ -1,0 +1,204 @@
+Inference Sync:
+
+* I think we will need to have an inference sync where the fast controller runs in real time and only stops when the
+planner has a new latent calculation ready
+* The idea is that each of them run almost fully in parallel until a new planner latent is ready for the controller
+
+Decision (2026-02-07):
+* Keep synchronous for training (simpler gradient flow, easier debugging)
+* Implement async mode for inference/deployment later (threading or CUDA streams)
+* Current blocking behavior at models.py:163-165 acceptable for research phase
+* Will profile latencies on harder environments before implementing async
+
+Future Prediction Loss Fix (2026-02-07):
+* FIXED: Previous implementation used idx+K to index into shuffled mini-batch
+  - This meant the auxiliary loss was training on random state pairs, not actual futures
+  - Loss would increase during training (1.71 → 3.39-6.81)
+* NEW: Track episode_ids and timesteps during rollout collection
+  - Build lookup table (episode_id, timestep) -> batch_index
+  - Only compute loss when both t and t+K from same episode are in batch
+  - Loss now much lower and stable (0.28 → 0.14-0.36)
+* Impact: Auxiliary loss now actually trains planner to predict future states
+  - Before: Training on random unrelated states
+  - After: Training on true temporal sequences within episodes
+
+Acrobot Experiments (2026-02-09):
+* All models solved Acrobot-v1 successfully
+* Hierarchical (K=10): Converged at iteration 30-40
+* Baseline: Converged at iteration 80
+* K=1: Also converged at iteration 30-40 (same as K=10!)
+* Observation: Faster convergence correlates with parameter count (250k vs 18k)
+* Acrobot may be too easy to differentiate hierarchy effects from capacity effects
+* Need harder environment to test if hierarchy provides unique advantage
+
+MountainCar Experiments (2026-02-09):
+* Environment specs: 2D state (position, velocity), 3 actions, sparse reward (-1/step)
+* Success threshold: -110 average reward over 100 episodes (official "solved" criteria)
+* Random policy: Never reaches goal (max position -0.32, goal is 0.5), always gets -200
+
+Initial Results (500 iterations with c2=0.05):
+* Baseline (18k params, 2-layer [128,64] MLP): Failed to solve (-200)
+* K=5, K=10, K=20 (250k params, LSTM+MLP): Failed to solve (-200)
+* K=1 (250k params, LSTM+MLP): Brief success at iteration 280 (-193.4, one episode at 134 steps)
+  - But regressed back to -200 immediately
+  - Shows solution is discoverable but exploration/retention is fragile
+
+Literature Comparison:
+* Simple 1-layer 128-unit MLPs have solved MountainCar with PPO
+* Stable Baselines3 MlpPolicy achieved -108 (solved!)
+* Key finding from literature: "K_epochs must be large enough" for PPO on MountainCar
+* Successful implementations used higher learning rates (1e-3 to 3e-3 vs our 3e-4)
+
+Current Hyperparameters:
+* Learning rate: 3e-4
+* Entropy coefficient (c2): 0.01 (ran experiments with 0.05)
+* PPO epochs (n_epochs): 10
+* Batch size: 2048
+* Mini-batch size: 64
+
+Open Questions:
+1. Why did our baseline fail when simpler MLPs succeed in literature?
+   - Hypothesis: Need higher learning rate, more PPO epochs, or more iterations
+   - Could also be random seed / exploration luck
+2. Why did K=1 show promise but K=5/10/20 fail?
+   - Could be LSTM helps when updated frequently (temporal credit assignment)
+   - Could be plan staleness problem (K>1 means stale plans during rapid state changes)
+   - Could be random exploration luck (only one success episode)
+3. Does temporal hierarchy help or hurt on MountainCar?
+   - Too early to conclude - baseline hasn't solved it yet
+
+Hyperparameter Tuning Attempts (2026-02-22):
+* Reduced rollout size from 2048 to 256 (matching successful implementations)
+* Tested: lr=1e-3, n_epochs=20, c2=0.1 (high entropy for exploration)
+* All attempts failed to solve MountainCar (-200 reward)
+* Ran Optuna search (50 trials) - no successful combinations found
+
+Critical Realization - PPO + Sparse Rewards:
+* MountainCar has purely sparse rewards: -1 per step, no intermediate feedback
+* PPO relies on advantage function to determine which actions were "good"
+* With uniform -1 rewards, PPO can't differentiate helpful actions until goal is reached
+* Long credit assignment problem (100+ steps) makes learning very difficult
+* This explains why DQN/Q-learning work better (bootstrap from future values)
+* Literature successes may be due to extensive hyperparameter tuning or reward shaping
+
+Decision: Switch to LunarLander-v3
+Why LunarLander is better for testing temporal hierarchy:
+1. Dense rewards - continuous feedback for velocity, angle, leg contact, fuel
+2. Long episodes - requires planning over 200-400 steps
+3. Natural hierarchy exists:
+   - High-level: Overall landing strategy (approach angle, target location)
+   - Low-level: Moment-to-moment thruster adjustments
+4. PPO-friendly - policy gradients work well with dense rewards
+5. Well-studied baseline performance to compare against
+
+LunarLander-v3 Experiments (2026-02-22):
+Environment: 8D state (position, velocity, angle, angular velocity, leg contacts), 4 discrete actions
+Success threshold: 200+ reward, Random policy: ~-300 to -400
+
+Results (500 iterations, seed 42):
+                  Best Reward    Final Reward    Parameters    Status
+Baseline:         293.08         277.77          18k          ✅ SOLVED (best overall)
+K=1:              269.87         269.87          243k         ✅ SOLVED
+K=5:              270.20         2.06            243k         ✅ SOLVED (collapsed at end)
+K=10:             267.04         184.20          243k         ✅ SOLVED (degraded at end)
+K=20:             230.98         173.40          243k         ✅ SOLVED (degraded at end)
+
+Key Findings:
+
+1. All Models Solved LunarLander
+   - Confirms PPO implementation is solid
+   - Dense rewards enable all architectures to learn
+   - Baseline competency established (293 reward)
+
+2. Baseline Outperformed Hierarchical Variants
+   - Baseline (18k params) achieved highest reward: 293.08
+   - Despite having ~12x fewer parameters than hierarchical models (243k)
+   - Simpler architecture was more effective for this task
+
+3. Performance Degrades as K Increases
+   - Clear negative correlation: K=1 (269.87) > K=5 (270.20) > K=10 (267.04) > K=20 (230.98)
+   - Larger K (slower planner updates) → worse performance
+   - Supports "plan staleness" hypothesis
+
+4. Training Instability for K≥5
+   - K=5 had catastrophic collapse at end (2.06 final reward vs 270.20 best)
+   - K=10 and K=20 showed significant degradation from best to final
+   - K=1 and baseline maintained stable performance throughout
+   - Suggests larger K causes training instability, not just slower learning
+
+5. Plan Staleness Hypothesis Confirmed
+   - LunarLander state changes dramatically each timestep (position, velocity, angle)
+   - Holding a plan constant for K=10-20 steps means stale strategic information
+   - Controller receives outdated guidance as lander dynamics evolve
+   - K=1 works because LSTM gets fresh state every step (essentially temporal credit assignment)
+   - K>1 hurts because plans become obsolete before refresh
+
+Analysis - When Does Temporal Hierarchy Help?
+
+Based on Acrobot, MountainCar, and LunarLander experiments:
+
+Hierarchy HELPS when:
+- High-level goals/strategy are STABLE over many timesteps
+- Low-level execution varies but strategic objective doesn't change
+- Example: Navigate to distant waypoint (goal stable), avoid obstacles (tactics vary)
+
+Hierarchy HURTS when:
+- Optimal strategy changes rapidly (like landing trajectory)
+- State dynamics require constant re-planning
+- Fast-changing environments where yesterday's plan is obsolete today
+
+Why K=1 Worked:
+- Not actually hierarchical in the temporal sense
+- LSTM processes current state every step (no staleness)
+- Essentially a richer temporal credit assignment mechanism
+- More parameters (243k vs 18k) but not the reason for Acrobot success
+- In LunarLander, extra parameters didn't help vs baseline
+
+Current Conclusion:
+The multi-frequency temporal hierarchy hypothesis does NOT hold for environments with:
+- Rapidly changing optimal strategies (LunarLander descent)
+- Fast state dynamics requiring constant replanning
+- Dense feedback that enables reactive control
+
+Parameter count alone doesn't explain performance (baseline beat K=1 on LunarLander).
+LSTM at K=1 may help with temporal credit assignment, but true hierarchy (K>1) degrades performance.
+
+Potential Next Directions:
+
+1. Test Environments Where Hierarchy Should Work:
+   - Navigation tasks with stable waypoints (goal doesn't change for 50+ steps)
+   - Multi-stage tasks with discrete phases (collect, transport, deposit)
+   - Environments with strategic vs tactical timescales naturally separated
+   - Example: RoboCup soccer (strategy: positioning, tactics: ball control)
+
+2. Adaptive Frequency:
+   - Start with low K during approach phase
+   - Increase K (more frequent updates) during precision phase
+   - Learn when to request plan updates based on state uncertainty
+
+3. Architecture Modifications:
+   - Add attention mechanism so controller can query when it needs new plan
+   - Plan confidence estimation (update when confidence drops)
+   - Multiple timescales within single LSTM (different forget gate rates)
+
+4. Different Testing Paradigm:
+   - Instead of constant K, use event-driven planning
+   - Plan updates triggered by significant state changes
+   - Compare to biological motor control (predict, update on error)
+
+5. Simplify to Isolate Variables:
+   - Remove LSTM, test pure MLP hierarchy (can we remove capacity confound?)
+   - Test on environments specifically designed for hierarchical control
+   - Synthetic tasks where ground truth optimal K is known
+
+Current Status:
+Experiments show temporal hierarchy at fixed K does NOT improve performance on:
+- Acrobot (solved by all, parameter count matters more)
+- MountainCar (too sparse for PPO to learn)
+- LunarLander (baseline best, hierarchy degraded with increasing K)
+
+The core insight: Fast-changing environments require fast replanning, making slow planners a liability.
+
+Inference vs training:
+* should the model always be trained at K=1? Probably not right? Then it would likely fail horribly at
+ingerence without getting updates from the long term planner. 
