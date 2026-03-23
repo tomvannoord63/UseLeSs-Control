@@ -176,6 +176,75 @@ The project is designed for systematic ablations:
 
 See [run_experiments.sh](run_experiments.sh) for automated ablation suite.
 
+## Autonomous Research Loop
+
+The project includes an agentic research harness for overnight hypothesis-driven experiments.
+See [AGENT.md](AGENT.md) for the agent's instructions and [hypothesis_log.md](hypothesis_log.md)
+for accumulated findings (gitignored — survives `git reset`).
+
+### Setup
+
+```bash
+# Start the research environment: Claude in current pane, experiment pane on the right
+make research-cmux
+```
+
+### Running Experiments
+
+```bash
+make experiment                    # LunarLander-v3, K=10, hierarchical (default)
+make experiment K=5                # vary K
+make experiment TYPE=baseline      # run baseline
+make experiment ACCEL=--cuda       # CUDA acceleration
+make experiment ACCEL=             # CPU only
+make experiment-direct             # foreground run (no cmux required)
+```
+
+All runs tee output to `/tmp/useless-experiment.log`. The cmux pane surface ID is saved to
+`/tmp/useless-surfaces`.
+
+### Accessing Experiment Logs
+
+Two complementary methods are available:
+
+**Log file** — persists after the process ends. Use for result extraction and targeted search:
+```bash
+# Extract the final scalar metric
+make result
+# equivalent:
+grep "AGENT_RESULT:" /tmp/useless-experiment.log | tail -1 | awk '{print $2}'
+
+# Check for errors or crashes
+grep -i "error\|traceback\|exception" /tmp/useless-experiment.log
+
+# Watch a run in progress
+tail -f /tmp/useless-experiment.log
+```
+
+**Live pane output** — surface IDs are saved to `/tmp/useless-surfaces` when any `make experiment`
+runs. Use `cmux capture-pane` to see recent terminal output including training progress:
+```bash
+# Read the surface ID
+cat /tmp/useless-surfaces           # outputs: EXPERIMENT=surface:XX
+
+# Capture recent pane output (last 30 lines)
+make status
+# equivalent:
+source /tmp/useless-surfaces && cmux capture-pane --surface "$EXPERIMENT" | tail -30
+
+# Check if the run has finished
+source /tmp/useless-surfaces && cmux capture-pane --surface "$EXPERIMENT" | grep "Training complete"
+```
+
+### Key Files
+
+| File | Tracked | Purpose |
+|------|---------|---------|
+| `AGENT.md` | yes | Agent instructions: file boundaries, loop procedure, hypotheses |
+| `hypothesis_log.md` | **no** | Persistent experiment log; survives `git reset` |
+| `/tmp/useless-experiment.log` | no | Output from the most recent experiment run |
+| `/tmp/useless-surfaces` | no | cmux pane surface IDs for the current session |
+
 ## Code Entry Points
 
 - [main.py](main.py): CLI and experiment orchestration

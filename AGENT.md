@@ -57,16 +57,50 @@ For each experiment:
    ```
    Output is teed to `/tmp/useless-experiment.log`. The pane surface ID is saved to `/tmp/useless-surfaces`.
 
-6. **Monitor progress** (optional — experiment runs in its own pane):
+   If cmux is unavailable, fall back to:
+   ```bash
+   make experiment-direct            # runs in foreground, blocks until complete
+   ```
+
+6. **Monitor progress while the experiment runs:**
+
+   Via make (preferred):
    ```bash
    make status        # shows last 30 lines of the experiment pane
    ```
 
-7. **Wait for completion, then extract the result:**
+   Or directly:
    ```bash
-   make result        # greps /tmp/useless-experiment.log for AGENT_RESULT
+   # See what surface the experiment is on
+   cat /tmp/useless-surfaces         # outputs: EXPERIMENT=surface:XX
+
+   # Capture recent pane output
+   source /tmp/useless-surfaces && cmux capture-pane --surface "$EXPERIMENT" | tail -30
+
+   # Watch the log file grow
+   tail -f /tmp/useless-experiment.log
    ```
-   If `make result` returns nothing, the experiment is still running — check `make status`.
+
+7. **Detect completion and extract the result:**
+
+   The experiment is complete when `AGENT_RESULT:` appears in the log. Check with:
+   ```bash
+   grep "AGENT_RESULT:" /tmp/useless-experiment.log
+   ```
+
+   If that returns nothing, the experiment is still running — poll `make status` and try again.
+
+   Once complete, extract the scalar:
+   ```bash
+   make result
+   # equivalent to:
+   grep "AGENT_RESULT:" /tmp/useless-experiment.log | tail -1 | awk '{print $2}'
+   ```
+
+   You can also confirm completion by checking the pane for "Training complete!":
+   ```bash
+   source /tmp/useless-surfaces && cmux capture-pane --surface "$EXPERIMENT" | grep "Training complete"
+   ```
 
 8. **Compare to baseline** — the current best is in `hypothesis_log.md`
 9. **Decide keep or discard:**
