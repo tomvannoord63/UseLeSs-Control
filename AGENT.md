@@ -47,20 +47,32 @@ For each experiment:
    git add models.py
    git commit -m "hypothesis: <one line description>"
    ```
-5. **Run the experiment:**
+5. **Launch the experiment in a cmux pane:**
    ```bash
-   python main.py --agent-mode --env LunarLander-v3 --agent-type hierarchical --K 10 --mps 2>&1 | tee /tmp/agent_run.log
+   make experiment                   # default: LunarLander-v3, K=10, hierarchical, --mps
+   make experiment ACCEL=--cuda      # if on CUDA
+   make experiment ACCEL=            # CPU only
+   make experiment K=5               # vary K
+   make experiment TYPE=baseline     # run baseline for comparison
    ```
-   (Drop `--mps` if not on Apple Silicon. Use `--cuda` if CUDA is available. Otherwise omit both.)
-6. **Extract the result:**
+   Output is teed to `/tmp/useless-experiment.log`. The pane surface ID is saved to `/tmp/useless-surfaces`.
+
+6. **Monitor progress** (optional — experiment runs in its own pane):
    ```bash
-   grep "AGENT_RESULT:" /tmp/agent_run.log | tail -1 | awk '{print $2}'
+   make status        # shows last 30 lines of the experiment pane
    ```
-7. **Compare to baseline** — the current best is in `hypothesis_log.md`
-8. **Decide keep or discard:**
+
+7. **Wait for completion, then extract the result:**
+   ```bash
+   make result        # greps /tmp/useless-experiment.log for AGENT_RESULT
+   ```
+   If `make result` returns nothing, the experiment is still running — check `make status`.
+
+8. **Compare to baseline** — the current best is in `hypothesis_log.md`
+9. **Decide keep or discard:**
    - **Keep** if result exceeds previous best by more than 5.0 (noise buffer)
    - **Discard** otherwise: `git reset --hard HEAD~1`
-9. **Append to `hypothesis_log.md`** — always, regardless of keep/discard
+10. **Append to `hypothesis_log.md`** — always, regardless of keep/discard
 
 ---
 

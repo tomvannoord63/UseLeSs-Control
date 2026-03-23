@@ -1,0 +1,81 @@
+.PHONY: experiment research-cmux result status
+
+# ── Defaults ──────────────────────────────────────────────────────────────────
+ENV       ?= LunarLander-v3
+TYPE      ?= hierarchical
+K         ?= 10
+ACCEL     ?= --mps
+LOG       := /tmp/useless-experiment.log
+SURFACES  := /tmp/useless-surfaces
+
+# ── Single experiment (direct, no cmux) ──────────────────────────────────────
+# Useful for manual runs or when cmux is not available.
+experiment-direct:
+	python main.py --agent-mode --env $(ENV) --agent-type $(TYPE) --K $(K) $(ACCEL) \
+		2>&1 | tee $(LOG)
+
+# ── Launch experiment in a cmux pane ─────────────────────────────────────────
+# Creates a new right split, runs the experiment there, tees output to log.
+# Saves the pane surface ID to /tmp/useless-surfaces for later capture-pane calls.
+#
+# Usage:
+#   make experiment                        # defaults: LunarLander-v3, K=10, hierarchical
+#   make experiment K=5                    # vary K
+#   make experiment TYPE=baseline          # run baseline
+#   make experiment ENV=CartPole-v1 K=1    # different env
+#   make experiment ACCEL=--cuda           # use CUDA instead of MPS
+#   make experiment ACCEL=                 # CPU only
+experiment:
+	@if ! cmux ping >/dev/null 2>&1; then \
+		echo "cmux is not running — use 'make experiment-direct' instead."; \
+		exit 1; \
+	fi
+	@echo "Launching experiment in new pane (ENV=$(ENV), TYPE=$(TYPE), K=$(K))..."
+	@PANE=$$(cmux new-split right | awk '{print $$2}'); \
+	cmux send --surface "$$PANE" \
+		"cd $(PWD) && python main.py --agent-mode --env $(ENV) --agent-type $(TYPE) --K $(K) $(ACCEL) 2>&1 | tee $(LOG)"; \
+	cmux send-key --surface "$$PANE" Return; \
+	printf "EXPERIMENT=$$PANE\n" > $(SURFACES); \
+	echo "Experiment pane: $$PANE"; \
+	echo "Surface ID saved to $(SURFACES)"; \
+	echo "Log file: $(LOG)"
+
+# ── Check experiment status ───────────────────────────────────────────────────
+# Capture recent output from the experiment pane.
+status:
+	@if [ ! -f $(SURFACES) ]; then \
+		echo "No surfaces file found — has an experiment been launched?"; \
+		exit 1; \
+	fi
+	@source $(SURFACES) && cmux capture-pane --surface "$$EXPERIMENT" | tail -30
+
+# ── Extract result from completed experiment ──────────────────────────────────
+# Greps the log for the AGENT_RESULT line emitted at end of training.
+result:
+	@if [ ! -f $(LOG) ]; then \
+		echo "No log file found at $(LOG)"; \
+		exit 1; \
+	fi
+	@grep "AGENT_RESULT:" $(LOG) | tail -1 | awk '{print $$2}'
+
+# ── Full research environment (cmux) ─────────────────────────────────────────
+# Opens a right split ready for experiments. Claude stays in the current pane.
+# The right pane starts idle — use 'make experiment' to launch a run into it.
+#
+#   Left pane:   Claude Code (current)
+#   Right pane:  Experiment runner (idle, ready)
+research-cmux:
+	@if ! cmux ping >/dev/null 2>&1; then \
+		echo "cmux is not running — open cmux first."; \
+		exit 1; \
+	fi
+	@echo "Setting up research environment..."
+	@PANE=$$(cmux new-split right | awk '{print $$2}'); \
+	cmux send --surface "$$PANE" "cd $(PWD)"; \
+	cmux send-key --surface "$$PANE" Return; \
+	cmux send --surface "$$PANE" "echo 'Experiment pane ready. Use: make experiment [K=N] [TYPE=baseline]'"; \
+	cmux send-key --surface "$$PANE" Return; \
+	printf "EXPERIMENT=$$PANE\n" > $(SURFACES); \
+	echo "Research environment ready."; \
+	echo "Experiment pane: $$PANE"; \
+	echo "Run experiments with: make experiment [K=N] [TYPE=baseline] [ENV=...]"
