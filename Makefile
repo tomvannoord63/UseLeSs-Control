@@ -11,7 +11,7 @@ SURFACES  := /tmp/useless-surfaces
 # ── Single experiment (direct, no cmux) ──────────────────────────────────────
 # Useful for manual runs or when cmux is not available.
 experiment-direct:
-	python main.py --agent-mode --env $(ENV) --agent-type $(TYPE) --K $(K) $(ACCEL) \
+	source .venv/bin/activate && python -u main.py --agent-mode --env $(ENV) --agent-type $(TYPE) --K $(K) $(ACCEL) \
 		2>&1 | tee $(LOG)
 
 # ── Launch experiment in a cmux pane ─────────────────────────────────────────
@@ -33,7 +33,7 @@ experiment:
 	@echo "Launching experiment in new pane (ENV=$(ENV), TYPE=$(TYPE), K=$(K))..."
 	@PANE=$$(cmux new-split right | awk '{print $$2}'); \
 	cmux send --surface "$$PANE" \
-		"cd $(PWD) && python main.py --agent-mode --env $(ENV) --agent-type $(TYPE) --K $(K) $(ACCEL) 2>&1 | tee $(LOG)"; \
+		"cd $(PWD) && source .venv/bin/activate && python -u main.py --agent-mode --env $(ENV) --agent-type $(TYPE) --K $(K) $(ACCEL) 2>&1 | tee $(LOG)"; \
 	cmux send-key --surface "$$PANE" Return; \
 	printf "EXPERIMENT=$$PANE\n" > $(SURFACES); \
 	echo "Experiment pane: $$PANE"; \
