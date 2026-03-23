@@ -272,8 +272,20 @@ def parse_args():
         "--wandb-project", type=str, default="hierarchical-ppo", help="W&B project name"
     )
     parser.add_argument("--run-name", type=str, default=None, help="W&B run name")
+    parser.add_argument(
+        "--agent-mode",
+        action="store_true",
+        help="Short budget for autonomous research loop (150 iters, 20 eval eps, no checkpoints)",
+    )
 
     args = parser.parse_args()
+
+    # Agent mode: override defaults for fast autonomous experiments
+    if args.agent_mode:
+        args.n_iterations = 150
+        args.n_eval_episodes = 20
+        args.eval_frequency = 25
+        args.save_frequency = 999999  # effectively disabled
 
     # Generate run name if not provided
     if args.run_name is None:

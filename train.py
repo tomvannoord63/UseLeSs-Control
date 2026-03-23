@@ -536,6 +536,8 @@ def train(
     print(f"\n{'='*60}")
     print(f"Training complete! Best reward: {best_reward:.2f}")
     print(f"{'='*60}\n")
+    # Machine-parseable result for the autonomous research loop
+    print(f"AGENT_RESULT: {best_reward:.2f}")
 
 
 if __name__ == "__main__":
