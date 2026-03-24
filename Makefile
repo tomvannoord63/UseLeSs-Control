@@ -1,4 +1,4 @@
-.PHONY: experiment research-cmux result status wait
+.PHONY: experiment experiment-direct research-cmux result status wait kill
 
 # ── Defaults ──────────────────────────────────────────────────────────────────
 ENV       ?= LunarLander-v3
@@ -31,6 +31,10 @@ experiment:
 		echo "cmux is not running — use 'make experiment-direct' instead."; \
 		exit 1; \
 	fi
+	@if pgrep -f "main.py.*agent-mode" > /dev/null; then \
+		echo "Error: an experiment is already running. Run 'make status' to check or 'make kill' to stop it."; \
+		exit 1; \
+	fi
 	@echo "Launching experiment in new pane (ENV=$(ENV), TYPE=$(TYPE), K=$(K))..."
 	@PANE=$$(cmux new-split right | awk '{print $$2}'); \
 	sleep 3; \
@@ -50,6 +54,14 @@ status:
 		exit 1; \
 	fi
 	@source $(SURFACES) && cmux capture-pane --surface "$$EXPERIMENT" --lines 30
+
+# ── Kill running experiment ───────────────────────────────────────────────────
+kill:
+	@if pgrep -f "main.py.*agent-mode" > /dev/null; then \
+		pkill -f "main.py.*agent-mode" && echo "Experiment stopped."; \
+	else \
+		echo "No experiment running."; \
+	fi
 
 # ── Wait for experiment completion ───────────────────────────────────────────
 # Polls the log every 30s until AGENT_RESULT appears, then prints the result.
