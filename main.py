@@ -280,12 +280,15 @@ def parse_args():
 
     args = parser.parse_args()
 
-    # Agent mode: override defaults for fast autonomous experiments
+    # Agent mode: set fast experiment defaults, but explicit flags take precedence
     if args.agent_mode:
-        args.n_iterations = 150
-        args.n_eval_episodes = 20
-        args.eval_frequency = 25
-        args.save_frequency = 999999  # effectively disabled
+        if args.n_iterations == 1000:
+            args.n_iterations = 150
+        if args.n_eval_episodes == 10:
+            args.n_eval_episodes = 20
+        if args.eval_frequency == 10:
+            args.eval_frequency = 25
+        args.save_frequency = 999999  # always disabled in agent mode
 
     # Generate run name if not provided
     if args.run_name is None:

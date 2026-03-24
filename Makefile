@@ -5,6 +5,7 @@ ENV       ?= LunarLander-v3
 TYPE      ?= hierarchical
 K         ?= 10
 ACCEL     ?= --mps
+ITERS     ?= 150
 LOG       := /tmp/useless-experiment.log
 SURFACES  := /tmp/useless-surfaces
 
@@ -32,8 +33,9 @@ experiment:
 	fi
 	@echo "Launching experiment in new pane (ENV=$(ENV), TYPE=$(TYPE), K=$(K))..."
 	@PANE=$$(cmux new-split right | awk '{print $$2}'); \
+	sleep 3; \
 	cmux send --surface "$$PANE" \
-		"cd $(PWD) && source .venv/bin/activate && python -u main.py --agent-mode --env $(ENV) --agent-type $(TYPE) --K $(K) $(ACCEL) 2>&1 | tee $(LOG); exit"; \
+		"cd $(PWD) && source .venv/bin/activate && python -u main.py --agent-mode --env $(ENV) --agent-type $(TYPE) --K $(K) $(ACCEL) --n-iterations $(ITERS) 2>&1 | tee $(LOG); exit"; \
 	cmux send-key --surface "$$PANE" Return; \
 	printf "EXPERIMENT=$$PANE\n" > $(SURFACES); \
 	echo "Experiment pane: $$PANE"; \
