@@ -110,11 +110,6 @@ class HierarchicalPPOAgent(nn.Module):
     ):
         super().__init__()
 
-        # Smaller LSTM: reduce planner capacity to ease credit assignment
-        # through the long reward -> controller -> latent -> LSTM gradient path
-        planner_hidden = 32
-        latent_dim = 16
-
         self.state_dim = state_dim
         self.action_dim = action_dim
         self.latent_dim = latent_dim
