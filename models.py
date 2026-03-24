@@ -170,8 +170,12 @@ class HierarchicalPPOAgent(nn.Module):
             self.plan_latent = self.planner(state_history)
             self.time_since_plan = 0
 
+        # Apply decay to stale plans: controller sees plan confidence fade
+        # between updates rather than holding constant stale information
+        effective_plan = self.plan_latent * (0.85 ** self.time_since_plan)
+
         # Get action distribution
-        action_logits = self.controller(state, self.plan_latent)
+        action_logits = self.controller(state, effective_plan)
         dist = Categorical(logits=action_logits)
 
         if deterministic:
