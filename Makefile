@@ -6,13 +6,14 @@ TYPE      ?= hierarchical
 K         ?= 10
 ACCEL     ?= --mps
 ITERS     ?= 150
-LOG       := /tmp/useless-experiment.log
+SEED      ?= 42
+LOG       ?= /tmp/useless-experiment-$(TYPE)-K$(K)-seed$(SEED).log
 SURFACES  := /tmp/useless-surfaces
 
 # ── Single experiment (direct, no cmux) ──────────────────────────────────────
 # Useful for manual runs or when cmux is not available.
 experiment-direct:
-	source .venv/bin/activate && python -u main.py --agent-mode --env $(ENV) --agent-type $(TYPE) --K $(K) $(ACCEL) \
+	source .venv/bin/activate && python -u main.py --agent-mode --env $(ENV) --agent-type $(TYPE) --K $(K) $(ACCEL) --n-iterations $(ITERS) --seed $(SEED) \
 		2>&1 | tee $(LOG)
 
 # ── Launch experiment in a cmux pane ─────────────────────────────────────────
@@ -39,9 +40,9 @@ experiment:
 	@PANE=$$(cmux new-split right | awk '{print $$2}'); \
 	sleep 3; \
 	cmux send --surface "$$PANE" \
-		"cd $(PWD) && source .venv/bin/activate && python -u main.py --agent-mode --env $(ENV) --agent-type $(TYPE) --K $(K) $(ACCEL) --n-iterations $(ITERS) 2>&1 | tee $(LOG); exit"; \
+		"cd $(PWD) && source .venv/bin/activate && python -u main.py --agent-mode --env $(ENV) --agent-type $(TYPE) --K $(K) $(ACCEL) --n-iterations $(ITERS) --seed $(SEED) 2>&1 | tee $(LOG); exit"; \
 	cmux send-key --surface "$$PANE" Return; \
-	printf "EXPERIMENT=$$PANE\n" > $(SURFACES); \
+	printf "EXPERIMENT=$$PANE\nLOG=$(LOG)\n" > $(SURFACES); \
 	echo "Experiment pane: $$PANE"; \
 	echo "Surface ID saved to $(SURFACES)"; \
 	echo "Log file: $(LOG)"
@@ -69,19 +70,18 @@ kill:
 # Use in the background to avoid tying up the terminal:
 #   make wait &
 wait:
-	@echo "Waiting for experiment to complete (polling every 30s)..."
-	@until grep -q "AGENT_RESULT:" $(LOG) 2>/dev/null; do sleep 30; done
-	@echo "Experiment complete!"
-	@grep "AGENT_RESULT:" $(LOG) | tail -1
+	@if [ ! -f $(SURFACES) ]; then echo "No surfaces file — has an experiment been launched?"; exit 1; fi
+	@source $(SURFACES); \
+	echo "Waiting for experiment to complete (polling every 30s, log: $$LOG)..."; \
+	until grep -q "AGENT_RESULT:" "$$LOG" 2>/dev/null; do sleep 30; done; \
+	echo "Experiment complete!"; \
+	grep "AGENT_RESULT:" "$$LOG" | tail -1
 
 # ── Extract result from completed experiment ──────────────────────────────────
 # Greps the log for the AGENT_RESULT line emitted at end of training.
 result:
-	@if [ ! -f $(LOG) ]; then \
-		echo "No log file found at $(LOG)"; \
-		exit 1; \
-	fi
-	@grep "AGENT_RESULT:" $(LOG) | tail -1 | awk '{print $$2}'
+	@if [ ! -f $(SURFACES) ]; then echo "No surfaces file — has an experiment been launched?"; exit 1; fi
+	@source $(SURFACES) && grep "AGENT_RESULT:" "$$LOG" 2>/dev/null | tail -1 | awk '{print $$2}' || echo "No result yet — experiment still running?"
 
 # ── Full research environment (cmux) ─────────────────────────────────────────
 # Opens a right split ready for experiments. Claude stays in the current pane.
