@@ -224,7 +224,7 @@ class HierarchicalPPOAgent(nn.Module):
         timesteps,
         epsilon=0.2,
         c1=0.5,
-        c2=0.01,
+        c2=0.04,  # increased from 0.01 to prevent policy collapse via overconfidence
         c3=0.1,
     ):
         """
