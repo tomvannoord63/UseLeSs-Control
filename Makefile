@@ -36,7 +36,8 @@ experiment:
 		echo "Error: an experiment is already running. Run 'make status' to check or 'make kill' to stop it."; \
 		exit 1; \
 	fi
-	@echo "Launching experiment in new pane (ENV=$(ENV), TYPE=$(TYPE), K=$(K))..."
+	@echo "Launching experiment in new pane (ENV=$(ENV), TYPE=$(TYPE), K=$(K), SEED=$(SEED))..."
+	@rm -f $(LOG)
 	@PANE=$$(cmux new-split right | awk '{print $$2}'); \
 	sleep 3; \
 	cmux send --surface "$$PANE" \
