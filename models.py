@@ -132,8 +132,14 @@ class HierarchicalPPOAgent(nn.Module):
             nn.Linear(latent_dim, 64), nn.ReLU(), nn.Linear(64, state_dim)
         )
 
-        # Optimizer
-        self.optimizer = torch.optim.Adam(self.parameters(), lr=lr)
+        # Optimizer — separate LRs: LSTM/predictor slower than controller
+        # Addresses slow convergence and collapse by decoupling planning vs acting updates
+        self.optimizer = torch.optim.Adam([
+            {'params': self.planner.parameters(), 'lr': lr * 0.1},
+            {'params': self.future_predictor.parameters(), 'lr': lr * 0.1},
+            {'params': self.controller.parameters(), 'lr': lr},
+            {'params': self.value_head.parameters(), 'lr': lr},
+        ], lr=lr)
 
         # Internal state for rollouts
         self.plan_latent = None
