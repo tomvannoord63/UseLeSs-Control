@@ -122,9 +122,9 @@ class HierarchicalPPOAgent(nn.Module):
             state_dim, latent_dim, action_dim, controller_hidden
         )
 
-        # Value function — state only (plan is K steps stale; including it may corrupt advantages)
+        # Value function (shared planner, separate head)
         self.value_head = nn.Sequential(
-            nn.Linear(state_dim, 128), nn.ReLU(), nn.Linear(128, 1)
+            nn.Linear(state_dim + latent_dim, 128), nn.ReLU(), nn.Linear(128, 1)
         )
 
         # Auxiliary future predictor
@@ -203,7 +203,11 @@ class HierarchicalPPOAgent(nn.Module):
         Returns:
             value: [batch_size, 1] or [batch_size]
         """
-        value = self.value_head(state).squeeze(-1)
+        if plan_latent is None:
+            plan_latent = self.plan_latent
+
+        x = torch.cat([state, plan_latent], dim=-1)
+        value = self.value_head(x).squeeze(-1)
         return value
 
     def compute_loss(
