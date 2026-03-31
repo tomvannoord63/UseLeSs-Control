@@ -9,6 +9,7 @@ import wandb
 
 from models import BaselineController, HierarchicalPPOAgent
 from train import evaluate, train
+from utils import make_minigrid
 
 
 def set_seed(seed: int):
@@ -66,9 +67,13 @@ def main(args):
         device = torch.device("cpu")
     print(f"Using device: {device}")
 
-    # Create environments
-    env = gym.make(args.env)
-    eval_env = gym.make(args.env)
+    # Create environments — auto-wrap MiniGrid envs
+    if args.env.startswith("MiniGrid-"):
+        env = make_minigrid(args.env)
+        eval_env = make_minigrid(args.env)
+    else:
+        env = gym.make(args.env)
+        eval_env = gym.make(args.env)
 
     # Get dimensions
     state_dim = env.observation_space.shape[0]
