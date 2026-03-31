@@ -220,7 +220,7 @@ def parse_args():
 
     # Training
     parser.add_argument(
-        "--n-iterations", type=int, default=1000, help="Number of training iterations"
+        "--n-iterations", type=int, default=None, help="Number of training iterations (default: 150 in agent-mode, 1000 otherwise)"
     )
     parser.add_argument(
         "--n-steps-per-iter", type=int, default=2048, help="Steps per iteration"
@@ -248,10 +248,10 @@ def parse_args():
 
     # Evaluation
     parser.add_argument(
-        "--eval-frequency", type=int, default=10, help="Evaluate every N iterations"
+        "--eval-frequency", type=int, default=None, help="Evaluate every N iterations (default: 25 in agent-mode, 10 otherwise)"
     )
     parser.add_argument(
-        "--n-eval-episodes", type=int, default=10, help="Number of evaluation episodes"
+        "--n-eval-episodes", type=int, default=None, help="Number of evaluation episodes (default: 20 in agent-mode, 10 otherwise)"
     )
     parser.add_argument(
         "--render", action="store_true", help="Render during evaluation"
@@ -285,15 +285,23 @@ def parse_args():
 
     args = parser.parse_args()
 
-    # Agent mode: set fast experiment defaults, but explicit flags take precedence
+    # Apply mode-aware defaults: None means the user didn't pass the flag explicitly.
+    # agent-mode gets a short budget; normal mode gets full training defaults.
     if args.agent_mode:
-        if args.n_iterations == 1000:
+        if args.n_iterations is None:
             args.n_iterations = 150
-        if args.n_eval_episodes == 10:
+        if args.n_eval_episodes is None:
             args.n_eval_episodes = 20
-        if args.eval_frequency == 10:
+        if args.eval_frequency is None:
             args.eval_frequency = 25
         args.save_frequency = 999999  # always disabled in agent mode
+    else:
+        if args.n_iterations is None:
+            args.n_iterations = 1000
+        if args.n_eval_episodes is None:
+            args.n_eval_episodes = 10
+        if args.eval_frequency is None:
+            args.eval_frequency = 10
 
     # Generate run name if not provided
     if args.run_name is None:
