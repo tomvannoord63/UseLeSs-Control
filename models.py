@@ -60,11 +60,10 @@ class FastController(nn.Module):
         self.latent_dim = latent_dim
         self.action_dim = action_dim
 
-        # FiLM conditioning: state-conditioned scale and shift over plan latent
-        # Richer than scalar gate — shift allows plan to actively push controller
-        # toward behaviors, not just suppress/amplify existing features
-        self.film_scale = nn.Linear(state_dim, latent_dim)
-        self.film_shift = nn.Linear(state_dim, latent_dim)
+        # Gate: state determines how much of the plan to use
+        # Forces the controller to explicitly modulate plan influence
+        # rather than learning to zero-weight plan dimensions passively
+        self.plan_gate = nn.Linear(state_dim, latent_dim)
 
         # Build network
         layers = []
@@ -87,9 +86,8 @@ class FastController(nn.Module):
         Returns:
             action_logits: [batch_size, action_dim]
         """
-        scale = torch.sigmoid(self.film_scale(state))
-        shift = self.film_shift(state)
-        x = torch.cat([state, scale * plan_latent + shift], dim=-1)
+        gate = torch.sigmoid(self.plan_gate(state))
+        x = torch.cat([state, gate * plan_latent], dim=-1)
         action_logits = self.net(x)
         return action_logits
 
