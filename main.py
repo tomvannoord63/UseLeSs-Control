@@ -7,7 +7,7 @@ import numpy as np
 import torch
 import wandb
 
-from models import BaselineController, HierarchicalPPOAgent
+from models import BaselineController, HierarchicalPPOAgent, LSTMBaselineAgent
 from train import evaluate, train
 from utils import make_minigrid
 
@@ -44,6 +44,15 @@ def get_agent(args, state_dim: int, action_dim: int):
             lr=args.lr,
         )
         print("Created Baseline Controller")
+    elif args.agent_type == "lstm-baseline":
+        agent = LSTMBaselineAgent(
+            state_dim=state_dim,
+            action_dim=action_dim,
+            hidden_dim=args.planner_hidden,
+            history_len=args.history_len,
+            lr=args.lr,
+        )
+        print(f"Created LSTM Baseline Agent (always-on LSTM, hidden={args.planner_hidden})")
     else:
         raise ValueError(f"Unknown agent type: {args.agent_type}")
 
@@ -186,7 +195,7 @@ def parse_args():
         "--agent-type",
         type=str,
         default="hierarchical",
-        choices=["hierarchical", "baseline"],
+        choices=["hierarchical", "baseline", "lstm-baseline"],
         help="Agent type",
     )
     parser.add_argument(

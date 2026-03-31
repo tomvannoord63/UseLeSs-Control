@@ -442,6 +442,125 @@ class BaselineController(nn.Module):
         return total_loss, info
 
 
+class LSTMBaselineAgent(nn.Module):
+    """
+    Full-LSTM baseline: LSTM runs every timestep, directly outputting action logits.
+
+    Same parameter budget as HierarchicalPPOAgent (~243k) but no frequency separation —
+    the LSTM processes the state history on every single step.
+
+    Used to answer: does the hierarchical model achieve similar task performance
+    at K× lower LSTM inference cost? If yes, temporal hierarchy is validated as a
+    computationally efficient alternative to always-on recurrence.
+
+    Architecture:
+        LSTM(state_dim → hidden_dim) → policy head(hidden_dim → action_dim)
+                                      → value head(hidden_dim → 1)
+    """
+
+    def __init__(
+        self,
+        state_dim=4,
+        action_dim=2,
+        hidden_dim=128,
+        history_len=20,
+        lr=3e-4,
+    ):
+        super().__init__()
+        self.state_dim = state_dim
+        self.action_dim = action_dim
+        self.hidden_dim = hidden_dim
+        self.history_len = history_len
+
+        self.lstm = nn.LSTM(
+            input_size=state_dim,
+            hidden_size=hidden_dim,
+            num_layers=2,
+            batch_first=True,
+        )
+        self.policy_head = nn.Sequential(
+            nn.Linear(hidden_dim, 64), nn.ReLU(), nn.Linear(64, action_dim)
+        )
+        self.value_head = nn.Sequential(
+            nn.Linear(hidden_dim, 64), nn.ReLU(), nn.Linear(64, 1)
+        )
+        self.optimizer = torch.optim.Adam(self.parameters(), lr=lr)
+
+    def reset(self):
+        pass  # no cached state — history passed in each call
+
+    def _encode(self, state_history):
+        """Run LSTM over history, return final hidden state."""
+        _, (hidden, _) = self.lstm(state_history)
+        return hidden[-1]  # [batch, hidden_dim]
+
+    def act(self, state, state_history, deterministic=False):
+        single = state.dim() == 1
+        if single:
+            state = state.unsqueeze(0)
+            state_history = state_history.unsqueeze(0)
+
+        h = self._encode(state_history)
+        logits = self.policy_head(h)
+        dist = Categorical(logits=logits)
+        action = logits.argmax(dim=-1) if deterministic else dist.sample()
+        log_prob = dist.log_prob(action)
+        entropy = dist.entropy()
+
+        if single:
+            action = action.squeeze(0)
+            log_prob = log_prob.squeeze(0)
+            entropy = entropy.squeeze(0)
+
+        return action, log_prob, entropy
+
+    def get_value(self, state, state_history=None, plan_latent=None):
+        # state_history required; plan_latent ignored (signature compat)
+        if state_history is None:
+            raise ValueError("LSTMBaselineAgent.get_value requires state_history")
+        h = self._encode(state_history)
+        return self.value_head(h).squeeze(-1)
+
+    def compute_loss(
+        self,
+        states,
+        actions,
+        old_log_probs,
+        advantages,
+        returns,
+        state_histories,
+        epsilon=0.2,
+        c1=0.5,
+        c2=0.04,
+        # extra kwargs swallowed for interface compatibility with hierarchical agent
+        **kwargs,
+    ):
+        h = self._encode(state_histories)
+        logits = self.policy_head(h)
+        dist = Categorical(logits=logits)
+
+        new_log_probs = dist.log_prob(actions)
+        entropies = dist.entropy()
+        values = self.value_head(h).squeeze(-1)
+
+        ratio = torch.exp(new_log_probs - old_log_probs)
+        surr1 = ratio * advantages
+        surr2 = torch.clamp(ratio, 1 - epsilon, 1 + epsilon) * advantages
+        policy_loss = -torch.min(surr1, surr2).mean()
+        value_loss = F.mse_loss(values, returns)
+        entropy_loss = -entropies.mean()
+
+        total_loss = policy_loss + c1 * value_loss + c2 * entropy_loss
+
+        info = {
+            "policy_loss": policy_loss.item(),
+            "value_loss": value_loss.item(),
+            "entropy": entropies.mean().item(),
+            "total_loss": total_loss.item(),
+        }
+        return total_loss, info
+
+
 if __name__ == "__main__":
     # Test the models
     print("Testing SlowPlanner...")

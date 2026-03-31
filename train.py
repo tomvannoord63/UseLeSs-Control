@@ -66,7 +66,10 @@ def collect_rollouts(
         # Get action
         with torch.no_grad():
             action, log_prob, _ = agent.act(state_tensor, history_tensor)
-            value = agent.get_value(state_tensor.unsqueeze(0))
+            if hasattr(agent, "lstm") and not hasattr(agent, "planner"):
+                value = agent.get_value(state_tensor.unsqueeze(0), history_tensor.unsqueeze(0))
+            else:
+                value = agent.get_value(state_tensor.unsqueeze(0))
 
         # Store plan latent if hierarchical
         if hasattr(agent, "plan_latent") and agent.plan_latent is not None:
@@ -206,6 +209,7 @@ def update_policy(
 
     n_samples = len(rollouts["states"])
     is_hierarchical = hasattr(agent, "planner")
+    is_lstm_baseline = hasattr(agent, "lstm") and not is_hierarchical
 
     epoch_losses = {
         "policy_loss": [],
@@ -269,8 +273,23 @@ def update_policy(
                     c2=c2,
                     c3=c3,
                 )
+            elif is_lstm_baseline:
+                batch_histories = torch.FloatTensor(
+                    rollouts["state_histories"][batch_indices]
+                ).to(device)
+                loss, info = agent.compute_loss(
+                    batch_states,
+                    batch_actions,
+                    batch_old_log_probs,
+                    batch_advantages,
+                    batch_returns,
+                    state_histories=batch_histories,
+                    epsilon=epsilon,
+                    c1=c1,
+                    c2=c2,
+                )
             else:
-                # Baseline controller
+                # Memoryless baseline controller
                 loss, info = agent.compute_loss(
                     batch_states,
                     batch_actions,
