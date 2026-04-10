@@ -37,6 +37,7 @@ def collect_rollouts(
     plan_latents = []
     episode_ids = []
     timesteps = []
+    hidden_states = []  # stored LSTM hidden states for carry_hidden mode
 
     state, _ = env.reset()
     state_history = deque(maxlen=history_len)
@@ -49,12 +50,23 @@ def collect_rollouts(
     current_episode_id = 0
     current_timestep = 0
 
+    carry_hidden = getattr(agent, "carry_hidden", False)
+
     for step in range(n_steps):
         # Track if plan updates this step (only for hierarchical agent)
         if hasattr(agent, "time_since_plan"):
             plan_updated = agent.time_since_plan >= agent.K
         else:
             plan_updated = False
+
+        # Snapshot hidden state BEFORE act() (for carry_hidden gradient recomputation)
+        if carry_hidden and plan_updated:
+            pre_hidden = (
+                agent.hidden_state[0].detach().cpu().clone(),
+                agent.hidden_state[1].detach().cpu().clone(),
+            ) if agent.hidden_state is not None else None
+        else:
+            pre_hidden = None
 
         # Prepare tensors, padding history to history_len if not yet full
         state_tensor = torch.FloatTensor(state).to(device)
@@ -76,6 +88,9 @@ def collect_rollouts(
             plan_latents.append(agent.plan_latent.cpu().numpy().squeeze())
         else:
             plan_latents.append(np.zeros(64))  # Dummy for baseline
+
+        # Store hidden state snapshot for carry_hidden gradient recomputation
+        hidden_states.append(pre_hidden)
 
         # Step environment
         next_state, reward, terminated, truncated, _ = env.step(action.item())
@@ -125,6 +140,7 @@ def collect_rollouts(
         "episode_ids": np.array(episode_ids),
         "timesteps": np.array(timesteps),
         "episode_rewards": episode_rewards,
+        "hidden_states": hidden_states,  # list of (h, c) tuples or None per step
     }
 
     return rollouts
@@ -185,6 +201,7 @@ def update_policy(
     c1: float = 0.5,
     c2: float = 0.01,
     c3: float = 0.1,
+    c4: float = 0.1,
     device: str = "cpu",
 ) -> Dict[str, float]:
     """
@@ -201,6 +218,7 @@ def update_policy(
         c1: value loss coefficient
         c2: entropy coefficient
         c3: auxiliary loss coefficient (hierarchical only)
+        c4: curvature regularization coefficient (hierarchical only)
         device: torch device
 
     Returns:
@@ -220,6 +238,7 @@ def update_policy(
 
     if is_hierarchical:
         epoch_losses["future_pred_loss"] = []
+        epoch_losses["curv_loss"] = []
         epoch_losses["n_plan_updates"] = []
 
     for epoch in range(n_epochs):
@@ -256,6 +275,11 @@ def update_policy(
                 batch_episode_ids = rollouts["episode_ids"][batch_indices]
                 batch_timesteps = rollouts["timesteps"][batch_indices]
 
+                # Gather stored hidden states for this batch (carry_hidden mode)
+                batch_hidden_states = None
+                if agent.carry_hidden and "hidden_states" in rollouts:
+                    batch_hidden_states = [rollouts["hidden_states"][i] for i in batch_indices]
+
                 # Compute loss
                 loss, info = agent.compute_loss(
                     batch_states,
@@ -272,6 +296,8 @@ def update_policy(
                     c1=c1,
                     c2=c2,
                     c3=c3,
+                    c4=c4,
+                    stored_hidden_states=batch_hidden_states,
                 )
             elif is_lstm_baseline:
                 batch_histories = torch.FloatTensor(
@@ -391,6 +417,118 @@ def evaluate(
     return metrics
 
 
+def pretrain_planner(
+    agent,
+    env,
+    n_episodes: int = 200,
+    n_epochs: int = 50,
+    batch_size: int = 256,
+    history_len: int = 60,
+    lr: float = 1e-3,
+    device: str = "cpu",
+) -> float:
+    """Phase 1 of Exp 17: pre-train planner to encode the first observation.
+
+    Collects random-policy rollouts, then trains planner + future_predictor
+    to predict the first observation from the plan_latent at every timestep.
+    This gives the LSTM a supervised signal to identify and retain the most
+    temporally-persistent feature — bypassing sparse PPO credit assignment.
+
+    After pre-training, freezes planner + future_predictor parameters and
+    rebuilds the agent's optimizer to exclude them.
+
+    Returns:
+        Final pre-training loss.
+    """
+    import torch.nn.functional as F
+
+    print(f"\n{'='*60}")
+    print("Phase 1: Pre-training planner on random rollouts")
+    print(f"{'='*60}")
+    print(f"  Episodes: {n_episodes}, Epochs: {n_epochs}, History len: {history_len}")
+
+    # Collect random rollouts
+    all_histories = []
+    all_first_obs = []
+
+    for ep in range(n_episodes):
+        state, _ = env.reset()
+        first_obs = state.copy()
+        history = deque(maxlen=history_len)
+        history.append(state)
+
+        done = False
+        while not done:
+            action = env.action_space.sample()
+            next_state, _, terminated, truncated, _ = env.step(action)
+            history.append(next_state)
+            state = next_state
+            done = terminated or truncated
+
+            # Build padded history (same scheme as collect_rollouts)
+            hist_list = list(history)
+            if len(hist_list) < history_len:
+                hist_list = [hist_list[0]] * (history_len - len(hist_list)) + hist_list
+
+            all_histories.append(np.array(hist_list))
+            all_first_obs.append(first_obs)
+
+    histories = torch.FloatTensor(np.array(all_histories)).to(device)
+    targets = torch.FloatTensor(np.array(all_first_obs)).to(device)
+
+    n_samples = len(histories)
+    print(f"  Collected {n_samples} samples from {n_episodes} episodes")
+
+    # Only optimise planner + future_predictor
+    pretrain_params = (
+        list(agent.planner.parameters()) + list(agent.future_predictor.parameters())
+    )
+    optimizer = torch.optim.Adam(pretrain_params, lr=lr)
+
+    avg_loss = 0.0
+    for epoch in range(n_epochs):
+        perm = torch.randperm(n_samples, device="cpu")
+        epoch_loss = 0.0
+        n_batches = 0
+
+        for i in range(0, n_samples, batch_size):
+            batch_idx = perm[i : i + batch_size]
+            batch_hist = histories[batch_idx]
+            batch_target = targets[batch_idx]
+
+            plan_latent, _ = agent.planner(batch_hist)
+            predicted = agent.future_predictor(plan_latent)
+            loss = F.mse_loss(predicted, batch_target)
+
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+
+            epoch_loss += loss.item()
+            n_batches += 1
+
+        avg_loss = epoch_loss / n_batches
+        if epoch % 10 == 0 or epoch == n_epochs - 1:
+            print(f"  Epoch {epoch:3d}/{n_epochs}: loss = {avg_loss:.6f}")
+
+    # Freeze planner + future_predictor
+    for param in pretrain_params:
+        param.requires_grad = False
+
+    trainable = [p for p in agent.parameters() if p.requires_grad]
+    agent.optimizer = torch.optim.Adam(
+        trainable, lr=agent.optimizer.defaults["lr"]
+    )
+
+    n_frozen = sum(p.numel() for p in pretrain_params)
+    n_trainable = sum(p.numel() for p in trainable)
+    print(f"\n  Planner frozen: {n_frozen:,} params")
+    print(f"  Trainable (controller + value_head): {n_trainable:,} params")
+    print(f"  Phase 1 complete. Final loss: {avg_loss:.6f}\n")
+
+    return avg_loss
+
+
 def train(
     agent,
     env,
@@ -405,6 +543,7 @@ def train(
     c1: float = 0.5,
     c2: float = 0.01,
     c3: float = 0.1,
+    c4: float = 0.1,
     history_len: int = 20,
     eval_frequency: int = 10,
     n_eval_episodes: int = 10,
@@ -475,6 +614,7 @@ def train(
             c1=c1,
             c2=c2,
             c3=c3,
+            c4=c4,
             device=device,
         )
 

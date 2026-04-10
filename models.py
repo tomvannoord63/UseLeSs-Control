@@ -28,15 +28,17 @@ class SlowPlanner(nn.Module):
 
         self.to_latent = nn.Sequential(nn.Linear(hidden_dim, latent_dim), nn.ReLU())
 
-    def forward(self, state_history):
+    def forward(self, state_history, hidden_state=None):
         """
         Args:
             state_history: [batch_size, seq_len, state_dim]
+            hidden_state: optional (h, c) tuple to initialise LSTM from
         Returns:
             plan_latent: [batch_size, latent_dim]
+            hidden_state: (h, c) tuple — LSTM hidden state after processing
         """
         # LSTM forward pass
-        lstm_out, (hidden, cell) = self.lstm(state_history)
+        lstm_out, (hidden, cell) = self.lstm(state_history, hidden_state)
 
         # Use final hidden state
         final_hidden = hidden[-1]  # [batch_size, hidden_dim]
@@ -44,7 +46,7 @@ class SlowPlanner(nn.Module):
         # Project to latent space
         plan_latent = self.to_latent(final_hidden)
 
-        return plan_latent
+        return plan_latent, (hidden, cell)
 
 
 class FastController(nn.Module):
@@ -115,6 +117,7 @@ class HierarchicalPPOAgent(nn.Module):
         self.latent_dim = latent_dim
         self.K = K  # Planner update frequency
         self.history_len = history_len
+        self.carry_hidden = False  # toggled via --carry-hidden flag
 
         # Components
         self.planner = SlowPlanner(state_dim, planner_hidden, latent_dim)
@@ -143,6 +146,8 @@ class HierarchicalPPOAgent(nn.Module):
         """Reset internal state (call at episode start)."""
         self.plan_latent = None
         self.time_since_plan = self.K
+        self.hidden_state = None  # LSTM (h, c) carried across K-step calls
+        self.recent_obs = []      # observations since last plan update
 
     def act(self, state, state_history, deterministic=False):
         """
@@ -167,8 +172,15 @@ class HierarchicalPPOAgent(nn.Module):
 
         # Update plan if needed
         if self.time_since_plan >= self.K:
-            self.plan_latent = self.planner(state_history)
+            if self.carry_hidden and self.hidden_state is not None:
+                # Feed only recent observations through LSTM, continuing from saved hidden state
+                recent = torch.FloatTensor(np.array(self.recent_obs)).unsqueeze(0).to(state.device) if self.recent_obs else state_history
+                self.plan_latent, self.hidden_state = self.planner(recent, self.hidden_state)
+            else:
+                # Default: process full history window from scratch
+                self.plan_latent, self.hidden_state = self.planner(state_history)
             self.time_since_plan = 0
+            self.recent_obs = []  # reset after plan update
 
         # Get action distribution
         action_logits = self.controller(state, self.plan_latent)
@@ -183,6 +195,10 @@ class HierarchicalPPOAgent(nn.Module):
         entropy = dist.entropy()
 
         self.time_since_plan += 1
+
+        # Track observations for next carry-hidden plan update
+        if self.carry_hidden:
+            self.recent_obs.append(state.squeeze(0).cpu().numpy())
 
         # Handle single state case
         if single_state:
@@ -226,6 +242,8 @@ class HierarchicalPPOAgent(nn.Module):
         c1=0.5,
         c2=0.04,  # increased from 0.01 to prevent policy collapse via overconfidence
         c3=0.1,
+        c4=0.0,   # curvature regularization — disabled by default (Exp 16: harmful on memory tasks)
+        stored_hidden_states=None,  # list of (h, c) tuples or None; used with carry_hidden
     ):
         """
         Compute PPO loss with auxiliary losses.
@@ -259,8 +277,31 @@ class HierarchicalPPOAgent(nn.Module):
         # This ensures gradients flow through planner
         update_indices = torch.where(plan_update_masks)[0]
         if len(update_indices) > 0:
-            updated_plans = self.planner(state_histories[update_indices])
-            plan_latents[update_indices] = updated_plans
+            if stored_hidden_states is not None and self.carry_hidden:
+                # carry_hidden mode: recompute each plan from its stored hidden state
+                # and the recent observations (stored in state_histories for these samples).
+                # Fall back to full history for episode starts (hidden_state is None).
+                fallback_indices = []
+                for i, idx in enumerate(update_indices):
+                    idx_val = idx.item()
+                    hs = stored_hidden_states[idx_val]
+                    if hs is None:
+                        fallback_indices.append(idx)
+                        continue
+                    h_stored, c_stored = hs
+                    h_t = h_stored.to(states.device)
+                    c_t = c_stored.to(states.device)
+                    hist = state_histories[idx : idx + 1]  # [1, seq_len, state_dim]
+                    plan, _ = self.planner(hist, (h_t, c_t))
+                    plan_latents[idx] = plan.squeeze(0)
+                if fallback_indices:
+                    fb = torch.stack(fallback_indices)
+                    plans, _ = self.planner(state_histories[fb])
+                    plan_latents[fb] = plans
+            else:
+                # Default: recompute from full history window
+                updated_plans, _ = self.planner(state_histories[update_indices])
+                plan_latents[update_indices] = updated_plans
 
         # Get action distribution (batched)
         action_logits = self.controller(states, plan_latents)
@@ -309,9 +350,49 @@ class HierarchicalPPOAgent(nn.Module):
         if n_future_preds > 0:
             future_pred_loss /= n_future_preds
 
+        # Curvature regularization (Exp 16 — Wang et al. 2026 "Temporal Straightening")
+        # L_curv = 1 - cosine_sim(v_t, v_{t+1})
+        # where v_t = plan[t+K] - plan[t] is the latent "velocity" vector.
+        # Straight trajectories: consecutive velocities align (cos_sim=1, loss=0).
+        # Curved trajectories: velocities diverge (cos_sim<1, loss>0).
+        # For K-step hierarchy specifically: straight trajectories mean a stale plan
+        # is a principled linear interpolation of where the latent "should" be.
+        #
+        # Requires three consecutive plan updates in the same episode (t, t+K, t+2K).
+        curv_loss = torch.tensor(0.0, device=states.device)
+        n_curv = 0
+
+        # Build lookup: (episode_id, timestep) -> batch_index, for plan-update steps only
+        plan_update_lookup = {}
+        for idx in update_indices:
+            key = (episode_ids[idx], timesteps[idx])
+            plan_update_lookup[key] = idx
+
+        for idx in update_indices:
+            ep = episode_ids[idx]
+            t = timesteps[idx]
+            key_next = (ep, t + self.K)
+            key_next2 = (ep, t + 2 * self.K)
+            if key_next in plan_update_lookup and key_next2 in plan_update_lookup:
+                z0 = plan_latents[idx]
+                z1 = plan_latents[plan_update_lookup[key_next]]
+                z2 = plan_latents[plan_update_lookup[key_next2]]
+                v01 = z1 - z0   # latent velocity from t to t+K
+                v12 = z2 - z1   # latent velocity from t+K to t+2K
+                cos_sim = F.cosine_similarity(v01.unsqueeze(0), v12.unsqueeze(0))
+                curv_loss = curv_loss + (1.0 - cos_sim).mean()
+                n_curv += 1
+
+        if n_curv > 0:
+            curv_loss = curv_loss / n_curv
+
         # Total loss
         total_loss = (
-            policy_loss + c1 * value_loss + c2 * entropy_loss + c3 * future_pred_loss
+            policy_loss
+            + c1 * value_loss
+            + c2 * entropy_loss
+            + c3 * future_pred_loss
+            + c4 * curv_loss
         )
 
         # Info dict for logging
@@ -320,6 +401,7 @@ class HierarchicalPPOAgent(nn.Module):
             "value_loss": value_loss.item(),
             "entropy": entropies.mean().item(),
             "future_pred_loss": future_pred_loss.item(),
+            "curv_loss": curv_loss.item(),
             "total_loss": total_loss.item(),
             "ratio_mean": ratio.mean().item(),
             "ratio_std": ratio.std().item(),
@@ -566,8 +648,9 @@ if __name__ == "__main__":
     print("Testing SlowPlanner...")
     planner = SlowPlanner(state_dim=4, hidden_dim=128, latent_dim=64)
     history = torch.randn(2, 20, 4)  # batch_size=2, seq_len=20, state_dim=4
-    plan = planner(history)
+    plan, hidden_state = planner(history)
     print(f"Plan shape: {plan.shape}")  # Should be [2, 64]
+    print(f"Hidden state shapes: h={hidden_state[0].shape}, c={hidden_state[1].shape}")
 
     print("\nTesting FastController...")
     controller = FastController(state_dim=4, latent_dim=64, action_dim=2)

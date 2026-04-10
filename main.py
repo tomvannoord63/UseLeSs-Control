@@ -8,8 +8,8 @@ import torch
 import wandb
 
 from models import BaselineController, HierarchicalPPOAgent, LSTMBaselineAgent
-from train import evaluate, train
-from utils import make_minigrid
+from train import evaluate, pretrain_planner, train
+from utils import make_memory_unbiased, make_minigrid, make_repeat_first
 
 
 def set_seed(seed: int):
@@ -76,8 +76,17 @@ def main(args):
         device = torch.device("cpu")
     print(f"Using device: {device}")
 
-    # Create environments — auto-wrap MiniGrid envs
-    if args.env.startswith("MiniGrid-"):
+    # Create environments
+    if args.env == "RepeatFirst":
+        env = make_repeat_first("Easy")
+        eval_env = make_repeat_first("Easy")
+    elif args.env == "RepeatFirstMedium":
+        env = make_repeat_first("Medium")
+        eval_env = make_repeat_first("Medium")
+    elif args.env.startswith("MiniGrid-Memory") and args.fixed_start:
+        env = make_memory_unbiased(args.env)
+        eval_env = make_memory_unbiased(args.env)
+    elif args.env.startswith("MiniGrid-"):
         env = make_minigrid(args.env)
         eval_env = make_minigrid(args.env)
     else:
@@ -94,6 +103,11 @@ def main(args):
     agent = get_agent(args, state_dim, action_dim)
     agent = agent.to(device)
 
+    # Enable carry-hidden mode if requested (hierarchical only)
+    if args.carry_hidden and hasattr(agent, "carry_hidden"):
+        agent.carry_hidden = True
+        print(f"Carry-hidden mode enabled: LSTM state persists across K-step calls")
+
     # Initialize wandb
     if args.wandb:
         wandb.init(
@@ -105,6 +119,20 @@ def main(args):
 
     # Train or evaluate
     if args.mode == "train":
+        # Phase 1: Pre-train planner if requested (Exp 17)
+        if args.pretrain and args.agent_type == "hierarchical":
+            pretrain_planner(
+                agent=agent,
+                env=env,
+                n_episodes=200,
+                n_epochs=50,
+                batch_size=256,
+                history_len=args.history_len,
+                device=device,
+            )
+            # Phase 2 uses c3=0 (planner is frozen, aux loss is irrelevant)
+            args.c3 = 0.0
+
         print(f"\n{'='*60}")
         print("Starting training...")
         print(f"{'='*60}\n")
@@ -123,6 +151,7 @@ def main(args):
             c1=args.c1,
             c2=args.c2,
             c3=args.c3,
+            c4=args.c4,
             history_len=args.history_len,
             eval_frequency=args.eval_frequency,
             n_eval_episodes=args.n_eval_episodes,
@@ -189,6 +218,11 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--cuda", action="store_true", help="Use CUDA if available")
     parser.add_argument("--mps", action="store_true", help="Use MPS (Apple Silicon) if available")
+    parser.add_argument(
+        "--fixed-start",
+        action="store_true",
+        help="MiniGrid Memory only: force agent to start at junction (eliminates MLP shortcut)",
+    )
 
     # Agent
     parser.add_argument(
@@ -254,6 +288,12 @@ def parse_args():
         default=0.1,
         help="Auxiliary loss coefficient (hierarchical only)",
     )
+    parser.add_argument(
+        "--c4",
+        type=float,
+        default=0.0,
+        help="Curvature regularization coefficient (hierarchical only, 0=disabled)",
+    )
 
     # Evaluation
     parser.add_argument(
@@ -290,6 +330,16 @@ def parse_args():
         "--agent-mode",
         action="store_true",
         help="Short budget for autonomous research loop (150 iters, 20 eval eps, no checkpoints)",
+    )
+    parser.add_argument(
+        "--pretrain",
+        action="store_true",
+        help="Pre-train planner on random rollouts before RL (Exp 17: Phase 1 supervised, Phase 2 frozen RL)",
+    )
+    parser.add_argument(
+        "--carry-hidden",
+        action="store_true",
+        help="Carry LSTM hidden state across K-step planner calls (enables long-horizon memory without large history_len)",
     )
 
     args = parser.parse_args()
