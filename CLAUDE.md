@@ -203,6 +203,37 @@ make experiment-direct             # foreground run (no cmux required)
 All runs tee output to `/tmp/useless-experiment.log`. The cmux pane surface ID is saved to
 `/tmp/useless-surfaces`.
 
+### Running Experiments (Agent Best Practice)
+
+When running experiments from within a Claude Code session, always use `run_in_background: true`
+on the Bash tool call. This lets the process run without blocking the context window and notifies
+you automatically when it completes:
+
+```
+# CORRECT — non-blocking, gets notified on completion
+Bash(run_in_background=true):
+  while ps aux | grep -q "[PID]"; do sleep 60; done && grep "AGENT_RESULT" /tmp/...
+
+# WRONG — blocks context window for the entire run duration
+Bash: sleep 600 && grep "AGENT_RESULT" /tmp/...
+```
+
+For long chains (multiple agents × seeds), use a shell script that runs agents sequentially
+within each chain, then launch one chain per seed in parallel — typically 3 processes total:
+
+```bash
+# Three chains, each running baseline → lstm-baseline → hierarchical sequentially
+bash /tmp/run_chain.sh 42 &   # seed 42
+bash /tmp/run_chain.sh 1  &   # seed 1
+bash /tmp/run_chain.sh 7  &   # seed 7
+
+# Wait in background — notified when all done
+while ps aux | grep -q "[PID1]\|[PID2]\|[PID3]"; do sleep 60; done && echo "done"
+```
+
+This avoids MPS/CUDA memory contention (never more than 3 concurrent Python processes) while
+minimising wall-clock time.
+
 ### Accessing Experiment Logs
 
 Two complementary methods are available:
