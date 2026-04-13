@@ -93,12 +93,13 @@ def collect_rollouts(
         hidden_states.append(pre_hidden)
 
         # Step environment
-        next_state, reward, terminated, truncated, _ = env.step(action.item())
+        action_np = action.cpu().numpy() if action.dim() > 0 else action.item()
+        next_state, reward, terminated, truncated, _ = env.step(action_np)
         done = terminated or truncated
 
         # Store transition
         states.append(state)
-        actions.append(action.item())
+        actions.append(action_np)
         log_probs.append(log_prob.item())
         rewards.append(reward)
         dones.append(done)
@@ -253,9 +254,11 @@ def update_policy(
             batch_states = torch.FloatTensor(rollouts["states"][batch_indices]).to(
                 device
             )
-            batch_actions = torch.LongTensor(rollouts["actions"][batch_indices]).to(
-                device
-            )
+            actions_arr = rollouts["actions"]
+            if actions_arr.ndim > 1:
+                batch_actions = torch.FloatTensor(actions_arr[batch_indices]).to(device)
+            else:
+                batch_actions = torch.LongTensor(actions_arr[batch_indices]).to(device)
             batch_old_log_probs = torch.FloatTensor(
                 rollouts["log_probs"][batch_indices]
             ).to(device)
@@ -392,7 +395,8 @@ def evaluate(
                     state_tensor, history_tensor, deterministic=True
                 )
 
-            state, reward, terminated, truncated, _ = env.step(action.item())
+            action_np = action.cpu().numpy() if action.dim() > 0 else action.item()
+            state, reward, terminated, truncated, _ = env.step(action_np)
             done = terminated or truncated
 
             state_history.append(state)

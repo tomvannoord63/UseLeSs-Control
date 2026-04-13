@@ -9,7 +9,7 @@ import wandb
 
 from models import BaselineController, HierarchicalPPOAgent, LSTMBaselineAgent
 from train import evaluate, pretrain_planner, train
-from utils import make_memory_unbiased, make_minigrid, make_repeat_first
+from utils import RunningNormalize, make_memory_unbiased, make_minigrid, make_repeat_first
 
 
 def set_seed(seed: int):
@@ -22,7 +22,8 @@ def set_seed(seed: int):
         torch.cuda.manual_seed_all(seed)
 
 
-def get_agent(args, state_dim: int, action_dim: int):
+def get_agent(args, state_dim: int, action_dim: int, continuous=False,
+              action_low=None, action_high=None):
     """Create agent based on config."""
     if args.agent_type == "hierarchical":
         agent = HierarchicalPPOAgent(
@@ -34,6 +35,9 @@ def get_agent(args, state_dim: int, action_dim: int):
             K=args.K,
             history_len=args.history_len,
             lr=args.lr,
+            continuous=continuous,
+            action_low=action_low,
+            action_high=action_high,
         )
         print(f"Created Hierarchical Agent (K={args.K})")
     elif args.agent_type == "baseline":
@@ -42,6 +46,9 @@ def get_agent(args, state_dim: int, action_dim: int):
             action_dim=action_dim,
             hidden_dims=args.controller_hidden,
             lr=args.lr,
+            continuous=continuous,
+            action_low=action_low,
+            action_high=action_high,
         )
         print("Created Baseline Controller")
     elif args.agent_type == "lstm-baseline":
@@ -51,6 +58,9 @@ def get_agent(args, state_dim: int, action_dim: int):
             hidden_dim=args.planner_hidden,
             history_len=args.history_len,
             lr=args.lr,
+            continuous=continuous,
+            action_low=action_low,
+            action_high=action_high,
         )
         print(f"Created LSTM Baseline Agent (always-on LSTM, hidden={args.planner_hidden})")
     else:
@@ -93,14 +103,38 @@ def main(args):
         env = gym.make(args.env)
         eval_env = gym.make(args.env)
 
+    # Wrap continuous environments with observation/reward normalization
+    if isinstance(env.action_space, gym.spaces.Box):
+        env = RunningNormalize(env)
+        eval_env = RunningNormalize(eval_env)
+        print("Applied RunningNormalize (obs + reward normalization)")
+
     # Get dimensions
     state_dim = env.observation_space.shape[0]
-    action_dim = env.action_space.n
-    print(f"Environment: {args.env}")
+    if isinstance(env.action_space, gym.spaces.Discrete):
+        action_dim = env.action_space.n
+        continuous = False
+        action_low = None
+        action_high = None
+        print(f"Environment: {args.env} (discrete)")
+    elif isinstance(env.action_space, gym.spaces.Box):
+        action_dim = env.action_space.shape[0]
+        continuous = True
+        action_low = torch.FloatTensor(env.action_space.low)
+        action_high = torch.FloatTensor(env.action_space.high)
+        print(f"Environment: {args.env} (continuous, action_dim={action_dim})")
+    else:
+        raise ValueError(f"Unsupported action space: {type(env.action_space)}")
     print(f"State dim: {state_dim}, Action dim: {action_dim}")
 
+    # Auto-adjust entropy coefficient for continuous actions (Gaussian entropy is much larger)
+    if continuous and args.c2 == 0.01:
+        args.c2 = 0.001
+        print(f"Auto-adjusted c2={args.c2} for continuous actions")
+
     # Create agent
-    agent = get_agent(args, state_dim, action_dim)
+    agent = get_agent(args, state_dim, action_dim, continuous=continuous,
+                      action_low=action_low, action_high=action_high)
     agent = agent.to(device)
 
     # Enable carry-hidden mode if requested (hierarchical only)

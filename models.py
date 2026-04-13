@@ -4,7 +4,57 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.distributions import Categorical
+from torch.distributions import Categorical, Normal
+
+
+class TanhNormal:
+    """Squashed Gaussian distribution: Normal + tanh rescaled to [low, high]."""
+
+    def __init__(self, mean, log_std, action_low, action_high):
+        self.normal = Normal(mean, log_std.exp())
+        self.action_low = action_low
+        self.action_high = action_high
+
+    def _squash(self, x):
+        """tanh then rescale from [-1, 1] to [low, high]."""
+        t = torch.tanh(x)
+        return self.action_low + (t + 1) * 0.5 * (self.action_high - self.action_low)
+
+    def _unsquash(self, action):
+        """Invert rescaling + tanh to get pre-squash value."""
+        t = (action - self.action_low) / (self.action_high - self.action_low) * 2 - 1
+        return torch.atanh(t.clamp(-0.999, 0.999))
+
+    def sample(self):
+        x = self.normal.rsample()
+        return self._squash(x)
+
+    @property
+    def mean_action(self):
+        return self._squash(self.normal.mean)
+
+    def log_prob(self, action):
+        x = self._unsquash(action)
+        lp = self.normal.log_prob(x)
+        # Jacobian correction for tanh squashing and rescaling
+        lp -= torch.log(1 - torch.tanh(x).pow(2) + 1e-6)
+        lp -= torch.log((self.action_high - self.action_low) * 0.5 + 1e-6)
+        return lp.sum(dim=-1)  # sum across action dims
+
+    def entropy(self):
+        # Approximate: use Normal entropy (exact is intractable with tanh)
+        return self.normal.entropy().sum(dim=-1)
+
+
+def make_dist(raw_output, continuous, action_low=None, action_high=None):
+    """Create action distribution from network output."""
+    if not continuous:
+        return Categorical(logits=raw_output)
+    mean, log_std = raw_output.chunk(2, dim=-1)
+    # Clamp for numerical stability; replace any NaN with 0
+    mean = torch.nan_to_num(mean, nan=0.0)
+    log_std = torch.nan_to_num(log_std, nan=0.0).clamp(-5, 2)
+    return TanhNormal(mean, log_std, action_low, action_high)
 
 
 class SlowPlanner(nn.Module):
@@ -56,11 +106,12 @@ class FastController(nn.Module):
     Operates at high frequency (every timestep).
     """
 
-    def __init__(self, state_dim=4, latent_dim=64, action_dim=2, hidden_dims=[128, 64]):
+    def __init__(self, state_dim=4, latent_dim=64, action_dim=2, hidden_dims=[128, 64], continuous=False):
         super().__init__()
         self.state_dim = state_dim
         self.latent_dim = latent_dim
         self.action_dim = action_dim
+        self.continuous = continuous
 
         # Gate: state determines how much of the plan to use
         # Forces the controller to explicitly modulate plan influence
@@ -76,7 +127,8 @@ class FastController(nn.Module):
             layers.append(nn.ReLU())
             input_dim = hidden_dim
 
-        layers.append(nn.Linear(input_dim, action_dim))
+        output_dim = 2 * action_dim if continuous else action_dim
+        layers.append(nn.Linear(input_dim, output_dim))
 
         self.net = nn.Sequential(*layers)
 
@@ -109,6 +161,9 @@ class HierarchicalPPOAgent(nn.Module):
         K=10,
         history_len=20,
         lr=3e-4,
+        continuous=False,
+        action_low=None,
+        action_high=None,
     ):
         super().__init__()
 
@@ -118,11 +173,19 @@ class HierarchicalPPOAgent(nn.Module):
         self.K = K  # Planner update frequency
         self.history_len = history_len
         self.carry_hidden = False  # toggled via --carry-hidden flag
+        self.continuous = continuous
+
+        if continuous and action_low is not None:
+            self.register_buffer("action_low", action_low)
+            self.register_buffer("action_high", action_high)
+        else:
+            self.action_low = None
+            self.action_high = None
 
         # Components
         self.planner = SlowPlanner(state_dim, planner_hidden, latent_dim)
         self.controller = FastController(
-            state_dim, latent_dim, action_dim, controller_hidden
+            state_dim, latent_dim, action_dim, controller_hidden, continuous=continuous
         )
 
         # Value function (shared planner, separate head)
@@ -183,11 +246,11 @@ class HierarchicalPPOAgent(nn.Module):
             self.recent_obs = []  # reset after plan update
 
         # Get action distribution
-        action_logits = self.controller(state, self.plan_latent)
-        dist = Categorical(logits=action_logits)
+        raw_output = self.controller(state, self.plan_latent)
+        dist = make_dist(raw_output, self.continuous, self.action_low, self.action_high)
 
         if deterministic:
-            action = action_logits.argmax(dim=-1)
+            action = dist.mean_action if self.continuous else raw_output.argmax(dim=-1)
         else:
             action = dist.sample()
 
@@ -304,8 +367,8 @@ class HierarchicalPPOAgent(nn.Module):
                 plan_latents[update_indices] = updated_plans
 
         # Get action distribution (batched)
-        action_logits = self.controller(states, plan_latents)
-        dist = Categorical(logits=action_logits)
+        raw_output = self.controller(states, plan_latents)
+        dist = make_dist(raw_output, self.continuous, self.action_low, self.action_high)
 
         new_log_probs = dist.log_prob(actions)
         entropies = dist.entropy()
@@ -418,20 +481,30 @@ class BaselineController(nn.Module):
     For ablation studies.
     """
 
-    def __init__(self, state_dim=4, action_dim=2, hidden_dims=[128, 64], lr=3e-4):
+    def __init__(self, state_dim=4, action_dim=2, hidden_dims=[128, 64], lr=3e-4,
+                 continuous=False, action_low=None, action_high=None):
         super().__init__()
 
         self.state_dim = state_dim
         self.action_dim = action_dim
+        self.continuous = continuous
+
+        if continuous and action_low is not None:
+            self.register_buffer("action_low", action_low)
+            self.register_buffer("action_high", action_high)
+        else:
+            self.action_low = None
+            self.action_high = None
 
         # Policy network
         layers = []
         input_dim = state_dim
+        output_dim = 2 * action_dim if continuous else action_dim
         for hidden_dim in hidden_dims:
             layers.append(nn.Linear(input_dim, hidden_dim))
             layers.append(nn.ReLU())
             input_dim = hidden_dim
-        layers.append(nn.Linear(input_dim, action_dim))
+        layers.append(nn.Linear(input_dim, output_dim))
 
         self.policy_net = nn.Sequential(*layers)
 
@@ -460,11 +533,11 @@ class BaselineController(nn.Module):
         else:
             single = False
 
-        action_logits = self.policy_net(state)
-        dist = Categorical(logits=action_logits)
+        raw_output = self.policy_net(state)
+        dist = make_dist(raw_output, self.continuous, self.action_low, self.action_high)
 
         if deterministic:
-            action = action_logits.argmax(dim=-1)
+            action = dist.mean_action if self.continuous else raw_output.argmax(dim=-1)
         else:
             action = dist.sample()
 
@@ -495,8 +568,8 @@ class BaselineController(nn.Module):
         c2=0.01,
     ):
         """Standard PPO loss."""
-        action_logits = self.policy_net(states)
-        dist = Categorical(logits=action_logits)
+        raw_output = self.policy_net(states)
+        dist = make_dist(raw_output, self.continuous, self.action_low, self.action_high)
 
         new_log_probs = dist.log_prob(actions)
         entropies = dist.entropy()
@@ -547,12 +620,23 @@ class LSTMBaselineAgent(nn.Module):
         hidden_dim=128,
         history_len=20,
         lr=3e-4,
+        continuous=False,
+        action_low=None,
+        action_high=None,
     ):
         super().__init__()
         self.state_dim = state_dim
         self.action_dim = action_dim
         self.hidden_dim = hidden_dim
         self.history_len = history_len
+        self.continuous = continuous
+
+        if continuous and action_low is not None:
+            self.register_buffer("action_low", action_low)
+            self.register_buffer("action_high", action_high)
+        else:
+            self.action_low = None
+            self.action_high = None
 
         self.lstm = nn.LSTM(
             input_size=state_dim,
@@ -560,8 +644,9 @@ class LSTMBaselineAgent(nn.Module):
             num_layers=2,
             batch_first=True,
         )
+        policy_output_dim = 2 * action_dim if continuous else action_dim
         self.policy_head = nn.Sequential(
-            nn.Linear(hidden_dim, 64), nn.ReLU(), nn.Linear(64, action_dim)
+            nn.Linear(hidden_dim, 64), nn.ReLU(), nn.Linear(64, policy_output_dim)
         )
         self.value_head = nn.Sequential(
             nn.Linear(hidden_dim, 64), nn.ReLU(), nn.Linear(64, 1)
@@ -583,9 +668,12 @@ class LSTMBaselineAgent(nn.Module):
             state_history = state_history.unsqueeze(0)
 
         h = self._encode(state_history)
-        logits = self.policy_head(h)
-        dist = Categorical(logits=logits)
-        action = logits.argmax(dim=-1) if deterministic else dist.sample()
+        raw_output = self.policy_head(h)
+        dist = make_dist(raw_output, self.continuous, self.action_low, self.action_high)
+        if deterministic:
+            action = dist.mean_action if self.continuous else raw_output.argmax(dim=-1)
+        else:
+            action = dist.sample()
         log_prob = dist.log_prob(action)
         entropy = dist.entropy()
 
@@ -618,8 +706,8 @@ class LSTMBaselineAgent(nn.Module):
         **kwargs,
     ):
         h = self._encode(state_histories)
-        logits = self.policy_head(h)
-        dist = Categorical(logits=logits)
+        raw_output = self.policy_head(h)
+        dist = make_dist(raw_output, self.continuous, self.action_low, self.action_high)
 
         new_log_probs = dist.log_prob(actions)
         entropies = dist.entropy()

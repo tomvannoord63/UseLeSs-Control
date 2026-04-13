@@ -122,6 +122,88 @@ def make_repeat_first(difficulty: str = "Easy") -> gym.Env:
     return DiscreteOneHot(cls())
 
 
+class RunningNormalize(gym.Wrapper):
+    """Running observation normalization and optional reward scaling.
+
+    Tracks a running mean/variance of observations and normalizes them to
+    approximately zero mean, unit variance. Applied identically to all agents
+    so comparisons remain fair.
+
+    For rewards, applies a running variance estimate to scale rewards to
+    roughly unit variance (no mean subtraction — preserves sign/incentive).
+
+    Standard practice for continuous-action PPO (Andrychowicz et al. 2021,
+    "What Matters In On-Policy Reinforcement Learning?").
+    """
+
+    def __init__(self, env: gym.Env, norm_obs=True, norm_reward=True,
+                 clip_obs=10.0, clip_reward=10.0, gamma=0.99, epsilon=1e-8):
+        super().__init__(env)
+        self.norm_obs = norm_obs
+        self.norm_reward = norm_reward
+        self.clip_obs = clip_obs
+        self.clip_reward = clip_reward
+        self.epsilon = epsilon
+
+        # Observation running stats
+        obs_shape = env.observation_space.shape
+        self.obs_mean = np.zeros(obs_shape, dtype=np.float64)
+        self.obs_var = np.ones(obs_shape, dtype=np.float64)
+        self.obs_count = 0
+
+        # Reward running stats (scalar)
+        self.ret = 0.0  # discounted return estimate
+        self.gamma = gamma
+        self.rew_var = 1.0
+        self.rew_count = 0
+
+    def _update_obs_stats(self, obs):
+        self.obs_count += 1
+        if self.obs_count == 1:
+            self.obs_mean = obs.astype(np.float64)
+            self.obs_var = np.zeros_like(self.obs_mean)
+        else:
+            delta = obs - self.obs_mean
+            self.obs_mean += delta / self.obs_count
+            delta2 = obs - self.obs_mean
+            self.obs_var += (delta * delta2 - self.obs_var) / self.obs_count
+
+    def _update_rew_stats(self, reward):
+        self.ret = self.ret * self.gamma + reward
+        self.rew_count += 1
+        if self.rew_count == 1:
+            self.rew_var = self.ret ** 2
+        else:
+            delta = self.ret ** 2 - self.rew_var
+            self.rew_var += delta / self.rew_count
+
+    def _normalize_obs(self, obs):
+        if not self.norm_obs or self.obs_count < 2:
+            return obs
+        std = np.sqrt(self.obs_var + self.epsilon)
+        return np.clip((obs - self.obs_mean) / std, -self.clip_obs, self.clip_obs).astype(np.float32)
+
+    def _normalize_reward(self, reward):
+        if not self.norm_reward or self.rew_count < 2:
+            return reward
+        std = np.sqrt(self.rew_var + self.epsilon)
+        return np.clip(reward / std, -self.clip_reward, self.clip_reward)
+
+    def reset(self, **kwargs):
+        obs, info = self.env.reset(**kwargs)
+        self.ret = 0.0
+        self._update_obs_stats(obs)
+        return self._normalize_obs(obs), info
+
+    def step(self, action):
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        self._update_obs_stats(obs)
+        self._update_rew_stats(reward)
+        if terminated or truncated:
+            self.ret = 0.0
+        return self._normalize_obs(obs), self._normalize_reward(reward), terminated, truncated, info
+
+
 def make_memory_unbiased(env_id: str = "MiniGrid-MemoryS13-v0", **kwargs) -> gym.Env:
     """Memory env with fixed start position, eliminating the memoryless-MLP shortcut.
 
