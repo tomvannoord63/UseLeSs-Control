@@ -204,6 +204,56 @@ class RunningNormalize(gym.Wrapper):
         return self._normalize_obs(obs), self._normalize_reward(reward), terminated, truncated, info
 
 
+class ContinuousRecall(gym.Env):
+    """Continuous-action memory task: remember and reproduce a target value.
+
+    At t=0, the agent observes a random target sampled from [-1, 1].
+    At every subsequent step, it must output that target as its action.
+
+    Observation: [current_step_noise, target_visible] where target_visible
+    is the target at t=0 and zero thereafter (forcing memorisation).
+
+    Action: Box([-1], [1]) — the agent's guess of the target.
+    Reward: -|action - target|² per step. Perfect memory → 0. Random → ~-0.33.
+
+    This is the continuous-action analogue of POPGym RepeatFirst:
+    provably requires memory, dense rewards, clear MLP ceiling.
+    """
+
+    metadata = {"render_modes": []}
+
+    def __init__(self, episode_len=50, obs_dim=2):
+        super().__init__()
+        self.episode_len = episode_len
+        self.obs_dim = obs_dim
+        self.observation_space = gym.spaces.Box(
+            low=-1.0, high=1.0, shape=(obs_dim,), dtype=np.float32
+        )
+        self.action_space = gym.spaces.Box(
+            low=-1.0, high=1.0, shape=(1,), dtype=np.float32
+        )
+        self.target = 0.0
+        self.t = 0
+
+    def reset(self, seed=None, options=None):
+        super().reset(seed=seed)
+        self.target = self.np_random.uniform(-1.0, 1.0)
+        self.t = 0
+        obs = np.array([self.np_random.uniform(-1.0, 1.0), self.target], dtype=np.float32)
+        return obs, {}
+
+    def step(self, action):
+        self.t += 1
+        action_val = float(np.clip(action, -1.0, 1.0).flat[0])
+        reward = -(action_val - self.target) ** 2
+        terminated = self.t >= self.episode_len
+        # After t=0, target is hidden (zero); noise continues
+        obs = np.array(
+            [self.np_random.uniform(-1.0, 1.0), 0.0], dtype=np.float32
+        )
+        return obs, reward, terminated, False, {}
+
+
 def make_memory_unbiased(env_id: str = "MiniGrid-MemoryS13-v0", **kwargs) -> gym.Env:
     """Memory env with fixed start position, eliminating the memoryless-MLP shortcut.
 

@@ -9,7 +9,7 @@ import wandb
 
 from models import BaselineController, HierarchicalPPOAgent, LSTMBaselineAgent
 from train import evaluate, pretrain_planner, train
-from utils import RunningNormalize, make_memory_unbiased, make_minigrid, make_repeat_first
+from utils import ContinuousRecall, RunningNormalize, make_memory_unbiased, make_minigrid, make_repeat_first
 
 
 def set_seed(seed: int):
@@ -93,6 +93,27 @@ def main(args):
     elif args.env == "RepeatFirstMedium":
         env = make_repeat_first("Medium")
         eval_env = make_repeat_first("Medium")
+    elif args.env == "ContinuousRecall":
+        env = ContinuousRecall()
+        eval_env = ContinuousRecall()
+    elif args.env.startswith("PendulumPO"):
+        from popgym.envs.position_only_pendulum import (
+            PositionOnlyPendulumEasy, PositionOnlyPendulumMedium, PositionOnlyPendulumHard,
+        )
+        difficulty = args.env.replace("PendulumPO", "") or "Easy"
+        cls = {"Easy": PositionOnlyPendulumEasy, "Medium": PositionOnlyPendulumMedium,
+               "Hard": PositionOnlyPendulumHard}[difficulty]
+        env = cls()
+        eval_env = cls()
+    elif args.env.startswith("PendulumNoisyPO"):
+        from popgym.envs.noisy_position_only_pendulum import (
+            NoisyPositionOnlyPendulumEasy, NoisyPositionOnlyPendulumMedium, NoisyPositionOnlyPendulumHard,
+        )
+        difficulty = args.env.replace("PendulumNoisyPO", "") or "Easy"
+        cls = {"Easy": NoisyPositionOnlyPendulumEasy, "Medium": NoisyPositionOnlyPendulumMedium,
+               "Hard": NoisyPositionOnlyPendulumHard}[difficulty]
+        env = cls()
+        eval_env = cls()
     elif args.env.startswith("MiniGrid-Memory") and args.fixed_start:
         env = make_memory_unbiased(args.env)
         eval_env = make_memory_unbiased(args.env)
