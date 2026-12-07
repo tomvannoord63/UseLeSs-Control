@@ -39,7 +39,8 @@ class TanhNormal:
         # Jacobian correction for tanh squashing and rescaling
         lp -= torch.log(1 - torch.tanh(x).pow(2) + 1e-6)
         lp -= torch.log((self.action_high - self.action_low) * 0.5 + 1e-6)
-        return lp.sum(dim=-1)  # sum across action dims
+        # Clamp to prevent extreme log-probs from blowing up the PPO ratio
+        return lp.sum(dim=-1).clamp(min=-20.0)  # sum across action dims
 
     def entropy(self):
         # Approximate: use Normal entropy (exact is intractable with tanh)
@@ -377,7 +378,7 @@ class HierarchicalPPOAgent(nn.Module):
         values = self.get_value(states, plan_latents)
 
         # PPO policy loss (clipped)
-        ratio = torch.exp(new_log_probs - old_log_probs)
+        ratio = torch.exp((new_log_probs - old_log_probs).clamp(-10, 10))
         surr1 = ratio * advantages
         surr2 = torch.clamp(ratio, 1 - epsilon, 1 + epsilon) * advantages
         policy_loss = -torch.min(surr1, surr2).mean()
@@ -577,7 +578,7 @@ class BaselineController(nn.Module):
         values = self.get_value(states)
 
         # PPO losses
-        ratio = torch.exp(new_log_probs - old_log_probs)
+        ratio = torch.exp((new_log_probs - old_log_probs).clamp(-10, 10))
         surr1 = ratio * advantages
         surr2 = torch.clamp(ratio, 1 - epsilon, 1 + epsilon) * advantages
         policy_loss = -torch.min(surr1, surr2).mean()
@@ -713,7 +714,7 @@ class LSTMBaselineAgent(nn.Module):
         entropies = dist.entropy()
         values = self.value_head(h).squeeze(-1)
 
-        ratio = torch.exp(new_log_probs - old_log_probs)
+        ratio = torch.exp((new_log_probs - old_log_probs).clamp(-10, 10))
         surr1 = ratio * advantages
         surr2 = torch.clamp(ratio, 1 - epsilon, 1 + epsilon) * advantages
         policy_loss = -torch.min(surr1, surr2).mean()

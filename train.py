@@ -333,6 +333,10 @@ def update_policy(
             # Backward pass
             agent.optimizer.zero_grad()
             loss.backward()
+            # Skip update if NaN/Inf gradients — prevents parameter corruption
+            if any(p.grad is not None and not torch.isfinite(p.grad).all()
+                   for p in agent.parameters()):
+                continue
             nn.utils.clip_grad_norm_(agent.parameters(), max_norm=0.5)
             agent.optimizer.step()
 
